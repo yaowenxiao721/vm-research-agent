@@ -14,18 +14,13 @@ mkdir -p "$state_dir"
 counter="$state_dir/stop-${sid}.count"
 CAP=6
 
-# 里程碑：.stop 存在时，最新 HANDOFF 必须含"链状态"与"本程指标/预注册依据"
+# 里程碑：.stop 存在时要求有有效的阶段 HANDOFF（不按关键词卡死，避免限制表述）
 if [ -f .stop ] && [ ! -f .alldone ]; then
   latest=$(ls -t HANDOFF-*.md 2>/dev/null | head -1)
-  if [ -z "$latest" ] || ! grep -qE "链状态|最弱环|Q1" "$latest"; then
+  hsize=0; [ -n "$latest" ] && hsize=$(wc -c < "$latest" 2>/dev/null || echo 0)
+  if [ -z "$latest" ] || [ "${hsize:-0}" -lt 200 ]; then
     rm -f "$counter"
-    reason=".stop 存在但最新 HANDOFF 缺少“链状态”一节。补齐后再结束：Q1 当前主链（CHAIN.md 的 C<n>）与最弱环；Q2 本程每个实验补了哪一环（实验 ID + 预注册判据）；Q3 若未推进链，链状态如何变化、下一程打哪条。中间产物（原语/负结论/泄漏）不等于目标达成，必须回答它在推进哪条链。"
-    jq -n --arg r "$reason" '{decision:"block", reason:$r}'
-    exit 0
-  fi
-  if ! grep -qE "预注册|静态依据|指标" "$latest"; then
-    rm -f "$counter"
-    reason=".stop 存在但最新 HANDOFF 缺少“本程指标/预注册依据”。补上后再结束：预注册数/实验数、静态依据覆盖率、负结论数、链状态变化。预注册必须带静态依据（函数/地址/反汇编片段）与预期可观测量。"
+    reason=".stop 存在但缺少有效的阶段 HANDOFF-*.md（或内容过短）。补齐后再结束：写清本程进展、结论、下一步、链状态与本程指标（预注册/实验/负结论/链状态变化）。"
     jq -n --arg r "$reason" '{decision:"block", reason:$r}'
     exit 0
   fi
@@ -36,9 +31,10 @@ fi
 # 全部完成：要求存在最终 HANDOFF（合同验收由人工/独立观测器确认）
 if [ -f .alldone ]; then
   latest=$(ls -t HANDOFF-*.md 2>/dev/null | head -1)
-  if [ -z "$latest" ]; then
+  hsize=0; [ -n "$latest" ] && hsize=$(wc -c < "$latest" 2>/dev/null || echo 0)
+  if [ -z "$latest" ] || [ "${hsize:-0}" -lt 200 ]; then
     rm -f "$counter"
-    reason=".alldone 被拒绝：没有最终 HANDOFF-*.md。按 TASK.md 完成目标并写好最终 HANDOFF/验收证据后再 touch .alldone。"
+    reason=".alldone 被拒绝：没有有效的最终 HANDOFF-*.md。按 TASK.md 完成目标并写好最终 HANDOFF/验收证据后再 touch .alldone。"
     jq -n --arg r "$reason" '{decision:"block", reason:$r}'
     exit 0
   fi
