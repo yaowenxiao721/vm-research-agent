@@ -1,0 +1,66 @@
+#!/usr/bin/env bash
+# vmlab — 实验室薄命令面（给研究 Agent 的"手"）
+# 用法: lab/vmlab <子命令> [参数...]
+# 可用环境变量/ lab/secrets.env 覆盖: ESX_HOST, WS_HOST, GUEST_VMID
+set -uo pipefail
+cd "$(dirname "$0")/.."
+[ -f lab/secrets.env ] && source lab/secrets.env
+export SSHPASS="${ESXI_ROOT_PASSWORD:-}"
+
+ESX_HOST="${ESX_HOST:-}"
+WS_HOST="${WS_HOST:-}"
+GUEST_VMID="${GUEST_VMID:-1}"
+
+esx_ssh(){
+  [ -n "$ESX_HOST" ] || { echo "ERROR: 设置 ESX_HOST（见 lab/secrets.env.example）" >&2; return 1; }
+  if [ -n "${ESXI_ROOT_PASSWORD:-}" ] && command -v sshpass >/dev/null; then
+    sshpass -e ssh -o StrictHostKeyChecking=accept-new "$ESX_HOST" "$@"
+  else
+    ssh -o StrictHostKeyChecking=accept-new "$ESX_HOST" "$@"
+  fi
+}
+
+case "${1:-help}" in
+  esx)          shift; esx_ssh "$@" ;;
+  host)         shift; [ -n "$WS_HOST" ] || { echo "ERROR: 设置 WS_HOST（见 lab/secrets.env.example）" >&2; exit 1; }; ssh -o BatchMode=yes "$WS_HOST" "$@" ;;
+  guest-state)  esx_ssh "vim-cmd vmsvc/getallvms" ;;
+  guest-on)     esx_ssh "vim-cmd vmsvc/power.on $GUEST_VMID" ;;
+  guest-off)    esx_ssh "vim-cmd vmsvc/power.off $GUEST_VMID" ;;
+  guest-restart)esx_ssh "vim-cmd vmsvc/power.reset $GUEST_VMID" ;;
+  recovery)
+    # 按 TASK.md 的崩溃恢复程序执行；目标 ESXi VM 挂了先恢复 ESXi，再开测试 guest
+    echo "[1/3] 通过 Workstation 宿主机恢复目标 ESXi VM ..."
+    ssh -o BatchMode=yes "$WS_HOST" "vmrun list" || true
+    echo "请确认目标 ESXi VMX 路径后执行（或交互式完成）："
+    echo "  ssh $WS_HOST 'vmrun stop <target.vmx> hard || true; vmrun start <target.vmx>'"
+    echo "[2/3] 等待 ESXi SSH 恢复 ..."
+    until esx_ssh true 2>/dev/null; do sleep 10; echo "  ...ESXi 未回"; done
+    echo "[3/3] 打开测试 guest (vmid $GUEST_VMID)"
+    esx_ssh "vim-cmd vmsvc/power.on $GUEST_VMID"
+    ;;
+  gc)
+    # 清理 7 天前的实验工作区（runs/）；blob 与 ledger 永不清
+    find runs -maxdepth 1 -type d -name "2*" -mtime +7 -exec rm -rf {} + 2>/dev/null
+    find runs -maxdepth 1 -type d -mtime +7 -not -path runs -exec rm -rf {} + 2>/dev/null || true
+    echo "gc 完成；当前 runs/ 大小：$(du -sh runs 2>/dev/null | cut -f1)"
+    ;;
+  doctor)
+    echo "== 工具 =="; for t in jq sshpass ssh df awk; do command -v $t >/dev/null && echo "OK  $t" || echo "--  $t"; done
+    echo "== 磁盘 =="; df -h . | tail -1
+    echo "== ESXi SSH =="; esx_ssh "hostname; uname -a" 2>&1 | head -2
+    echo "== Workstation 宿主机 SSH（公钥免密）=="; ssh -o BatchMode=yes -o ConnectTimeout=5 "$WS_HOST" "hostname" 2>&1 | head -1
+    echo "== guest 状态 =="; esx_ssh "vim-cmd vmsvc/power.getstate $GUEST_VMID" 2>&1
+    ;;
+  *)
+    cat <<'EOF'
+vmlab — 实验室薄命令面
+  esx <cmd...>       在 ESXi (ESX_HOST) 执行；仅编排/电源用
+  host <cmd...>      在 Workstation 宿主机 (WS_HOST，公钥免密) 执行
+  guest-state        列出 ESXi 上的 VM
+  guest-on|guest-off|guest-restart   测试 guest (GUEST_VMID，默认 1) 电源
+  recovery           崩溃恢复程序（按 TASK.md）
+  gc                 清理 7 天前的 runs/ 工作区
+  doctor             连通性/工具/凭据自检
+EOF
+    ;;
+esac

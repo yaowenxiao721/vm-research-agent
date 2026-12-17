@@ -1,0 +1,18 @@
+# 凭据与本地配置
+lab/api.env
+lab/secrets.env
+.claude/settings.json
+
+# 运行时状态与工作区
+.claude/state/
+.stop
+.alldone
+.halt
+.deadline
+*.pid
+runs/
+evidence/blobs/
+lab/rescued/
+bin/
+__pycache__/
+*.pyc
