@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# log.sh — ledger 追加器兼容入口；实际实现见 scripts/log.py
+# log.sh — ledger 追加器兼容入口；V3 优先走 wb log，缺失时退回 scripts/log.py
 # 用法:
 #   scripts/log.sh '{"kind":"result","note":"..."}'
 #   scripts/log.sh kind=result note="S78 identity solved"
@@ -22,4 +22,7 @@ pick_python() {
 }
 
 PY="$(pick_python)" || { echo "FATAL: 需要 Python 3.8+（可设置 PYTHON_BIN）" >&2; exit 1; }
+if [ -f tools/wb.py ]; then
+  exec "$PY" tools/wb.py log "$@"
+fi
 exec "$PY" scripts/log.py "$@"

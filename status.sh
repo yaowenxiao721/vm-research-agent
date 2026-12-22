@@ -26,6 +26,9 @@ line(){ printf '\n\033[1;36m== %s ==\033[0m\n' "$1"; }
 line "Supervisor 状态"
 "$PY" scripts/supervisor.py ctl status || echo "（尚未初始化）"
 
+line "V3 workbench 状态（可选工作台）"
+"$PY" tools/wb.py status 2>/dev/null || echo "（wb 尚未初始化或未创建状态）"
+
 line "最近运行日志"
 log=$(ls -t runs/runner-*.log 2>/dev/null | head -1)
 if [ -n "$log" ]; then

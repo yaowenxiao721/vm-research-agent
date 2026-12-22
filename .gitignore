@@ -11,7 +11,10 @@ lab/secrets.env
 .deadline
 *.pid
 runs/
-evidence/blobs/
+evidence/
+state/
+jobs/
+operator/
 lab/rescued/
 bin/
 __pycache__/

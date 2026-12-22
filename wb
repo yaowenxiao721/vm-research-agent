@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# V3 assistive workbench wrapper. stdlib-only Python; never a gate.
+set -euo pipefail
+
+DIR="$(cd "$(dirname "$0")" && pwd)"
+PY="${PYTHON_BIN:-}"
+if [ -z "$PY" ]; then
+  if command -v python3 >/dev/null 2>&1 && python3 -c 'import sys; raise SystemExit(sys.version_info < (3, 8))' >/dev/null 2>&1; then
+    PY=python3
+  elif command -v python >/dev/null 2>&1; then
+    PY=python
+  else
+    echo "wb: python 3.8+ is required" >&2
+    exit 1
+  fi
+fi
+
+exec "$PY" "$DIR/tools/wb.py" "$@"
