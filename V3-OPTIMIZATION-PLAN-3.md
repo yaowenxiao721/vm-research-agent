@@ -1,6 +1,6 @@
 # V3 大重构方案：武装 Agent 的研究工作台
 
-> 日期：2026-12-22　·　文档版本：v4（文件名 `V3-OPTIMIZATION-PLAN-3.md` 沿用序列）　·　数据 schema：v1　·　基线：`vm-research-agent@794c69b`　·　状态：设计稿，尚未实施
+> 日期：2026-12-22　·　文档版本：v5（文件名 `V3-OPTIMIZATION-PLAN-3.md` 沿用序列）　·　数据 schema：v1　·　基线：`vm-research-agent@794c69b`　·　状态：设计稿，尚未实施
 > 历史文件保留：`V3-OPTIMIZATION-PLAN.md`（v2 初稿）、`V3-OPTIMIZATION-PLAN-1.md`（安全与独立验收评审）、`V3-OPTIMIZATION-PLAN-2.md`（工作台 + 固定安全边界）。本文件是**大重构的总方案与唯一实施依据**，已内联所需验收细则；冲突时以本文件为准。
 
 **核心定位：V3 不是给 Claude 加一套规则，而是给 Claude 一套外挂研究装备。**
@@ -52,15 +52,26 @@
 
 ## 1. 设计原则
 
+### 1.0 总纲：Agent 自主性优先
+
+工作台负责降低信息获取、记录、验证和维护的成本。Agent 保留对任务方法、信息组织和工具使用的判断权。工作台提供的推断、建议和历史结论均可被质疑。不使用可选工具不构成任务失败，缺少结构化记录不构成缺少进展的证据。任何新增机制都应说明它为 Agent 消除了什么负担，以及它增加了什么负担。授权范围、人工停止权、数据保护和独立验收由外部可信机制保障。
+
+### 1.1 具体原则
+
 1. **武装优先（Assist first）**：所有工作台命令默认只记录、渲染、查询、提示；缺字段只提醒不拒绝写回；不因 Agent 不用某助手、不写某格式而阻止研究或停止。
 2. **安全边界固定**：冻结契约、人工/保护性停止、授权范围、宿主保护、独立验收、凭据与数据保护始终生效；即使工作台文件损坏或助手缺失，停止也立即可用。
-3. **外部状态是真值，且每类事实只有一个归属**：上下文只是缓存；知识、证据、血缘、计划都落在可读可查的文件中；派生视图与统计由工具生成，不手工双写（见 §3.0）。
-4. **轻量通用**：Python 3 标准库 + bash；数据为 JSON/JSONL/Markdown；无数据库、无常驻业务服务、无外部依赖；脚本幂等、可单独运行；不内置特定漏洞类型规则。
-5. **一项工具一个能力，高频动作一条命令**：每类助手解决一个具体瓶颈；提供 `wb record` 降低写回摩擦，细粒度命令保留给查询与补录。
-6. **渐进可读**：不要求一次性填满 schema；可以从一条 `wb log` 或一个 `SURFACES` 条目开始；旧笔记和旧交接保持可读。
-7. **对 Agent 友好**：统一 CLI、稳定 ID、机器可读输出（`--json`）、错误信息可执行、所有写入带真实时间与来源；Agent 不必记脚本细节。
-8. **fuzz 非必要不用**：默认不集成、不主动启动；确有具体需要时由 Agent 自选外部工具并用 `wb job` 托管。
-9. **提示缓存边界**：`CLAUDE.md` 与固定安全段构成稳定 system 前缀；`wb brief` 只通过首条用户消息或工具调用进入上下文，**不得拼进 system prompt**。
+3. **文件是持久化记录的权威来源，但记录中的判断依然可能出错**：上下文只是缓存；知识、证据、血缘、计划都落在可读可查的文件中；派生视图与统计由工具生成，不手工双写（见 §3.0）。历史结论、Agent 推断、外部资料均须带来源与可信度区分，不得自动获得指令权限（见 §3.0.1）。
+4. **三类信息分开处理**：
+   - **客观事实**：时间、哈希、文件内容、事件、独立验收结果——工作台准确记录和展示；
+   - **启发式判断**：空转提醒、覆盖度建议、差距提示——必须标明依据和不确定性，可忽略、可关闭，**不得作为 Agent 的绩效指标或停止依据**；
+   - **固定安全边界**：冻结合同、停止、授权、独立验收、数据保护——独立执行，Agent 不能自行解除。
+5. **轻量通用**：Python 3 标准库 + bash；数据为 JSON/JSONL/Markdown；无数据库、无常驻业务服务、无外部依赖；脚本幂等、可单独运行；不内置特定漏洞类型规则。
+6. **一项工具一个能力，高频动作一条命令**：每类助手解决一个具体瓶颈；提供 `wb record` 降低写回摩擦，细粒度命令保留给查询与补录。
+7. **渐进可读**：不要求一次性填满 schema；可以从一条 `wb log` 或一个 `SURFACES` 条目开始；旧笔记和旧交接保持可读。
+8. **对 Agent 友好**：统一 CLI、稳定 ID、机器可读输出（`--json`）、错误信息可执行、所有写入带真实时间与来源；Agent 不必记脚本细节。
+9. **fuzz 非必要不用**：默认不集成、不主动启动；确有具体需要时由 Agent 自选外部工具并用 `wb job` 托管。
+10. **提示缓存与指令边界**：`CLAUDE.md` 与固定安全段构成稳定 system 前缀；`wb brief` 只通过首条用户消息或工具调用进入上下文，**不得拼进 system prompt**；历史笔记和外部引用只能作为数据引用呈现，不能伪装成指令。
+11. **复杂度预算**：命令、字段、视图和测试的增加必须由实际观察到的摩擦或安全需求驱动；“减少 Agent 为工作台付出的劳动”与功能完整性同等重要。未验证净收益前不铺开第二波功能。
 
 ---
 
@@ -103,7 +114,7 @@
 | 写回/记录 | `wb record`（一站式高频入口）、`wb log`、`wb blob add/cat`、`wb surface`、`wb graph`、`wb primitive` |
 | 查询/上下文 | `wb find`、`wb brief`、`wb exp-brief`、`wb surface stats`、`wb graph query/lineage/coverage` |
 | 维护 | `wb compact --candidates/--commit`、`wb fsck [--fix]`、`wb rebuild`（`fsck --fix` 的别名） |
-| 运行/环境 | `wb submit`、`wb status`、`wb observe`、`wb job`、`wb lock`、`wb toolbox`、`wb wrapup-check` |
+| 运行/环境 | `wb stop-leg`（阶段结束，兼容 `.stop`）、`wb submit`（正式提交待独立验收，兼容 `.alldone`）、`wb status`、`wb observe`、`wb job`、`wb lock`、`wb toolbox`、`wb wrapup-check` |
 
 ### 2.2 目录结构（建议）
 
@@ -113,7 +124,7 @@ CLAUDE.md                   精简作战手册（稳定原则；禁止编辑 run
 prompts/                    固定启动/续跑提示（简洁）
 run.sh                      薄入口：启动 supervisor
 runtime/supervisor.py       生命周期状态机、停止优先、完整性校验、额度看护、多程接力
-runtime/journal.jsonl       运行控制事件（含启动时代码 commit SHA；运行事实，不用于验收）
+runs/supervisor/journal.jsonl 运行控制事件（含启动时代码 commit SHA；运行事实，不用于验收）
 wb / tools/wb.py / wb_lib/  工作台统一 CLI 与实现
 scripts/log.sh              兼容旧入口 → 调用 wb log
 acceptance/check.sh         独立 Host 标记检查（保留）
@@ -123,11 +134,11 @@ operator/                   控制面约定目录（停止决定、合同/代码
 state/                      工作台状态（默认 gitignore）
 evidence/                   证据 blob 与索引（默认 gitignore）
 primitives/  GAPS.md  CHAIN.md  HANDOFF-*.md  ledger.jsonl
-runs/  jobs/                运行与后台任务产物（默认 gitignore）
+runs/  jobs/                运行与后台任务产物（journal、日志、后台任务；默认 gitignore）
 tests/offline/              隔离离线测试（不调用正式 run.sh）
 ```
 
-`operator/` 在独立账户/只读挂载下才是硬隔离；同账户下按 §5.2 实现“完整性校验 + 篡改可见 + 明确提示软隔离”。
+`operator/`、代码与运行数据分离：代码目录受版本控制；`runs/`、`state/`、`evidence/` 等运行数据默认忽略。`operator/` 在独立账户/只读挂载下才是硬隔离；同账户下只提供一致性校验与异常提示，不声称可防同账户篡改（见 §5.2）。
 
 ### 2.3 为什么不把脚本散成多个 shell
 
@@ -150,8 +161,9 @@ V2 的助手是零散 shell，容易产生竞态与格式漂移。V3 用一个 P
 |---|---|---|
 | 合同、授权、验收判据 | `TASK.md`（人工） + `operator/` 哈希副本 | 简报摘要 |
 | 停止决定、解除、独立验收、导出审批、pristine 基线、代码哈希 | `operator/` 记录（人工/独立方） | 三轴状态展示 |
-| 运行生命周期事件 | `runtime/journal.jsonl` | `wb status`、结束语 |
+| 运行生命周期事件 | `runs/supervisor/journal.jsonl`（运行事实，不用于验收） | `wb status`、结束语 |
 | 节点、边、状态变更、负结论、冷摘要 | `state/exploration.jsonl`（**只追加**） | `EXPLORATION.md`、`DIGESTS.md`、覆盖统计、`wb brief` |
+| 按时间顺序的原始事件（预注册、实验、发现、决定） | `ledger.jsonl`（**只追加**，系统真实时间） | `wb find`、简报摘要；通过 `exp_id`/`event_id` 与图关联，不复制图的状态字段 |
 | 原语笔记与状态 | `primitives/P-*.md`（可选 frontmatter） | `primitives/INDEX.md`、图节点对原语的引用 |
 | 攻击面接口元数据 | `state/surfaces.json` | `SURFACES.md`、`surface stats`；状态/关联原语/实验/负结论全部由 `exploration` + `primitive` 聚合，不手写进 `surfaces.json` |
 | 证据内容 | `evidence/blobs/<sha256>` | `evidence/INDEX.jsonl` 索引（可校验修复） |
@@ -164,6 +176,14 @@ V2 的助手是零散 shell，容易产生竞态与格式漂移。V3 用一个 P
 3. `surfaces.json` 只放接口元数据：`id/name/category/entry/static_refs/notes`。接口状态、`exp_ids`、`primitives`、`negatives`、`next_hypothesis` 全部由工具从 `exploration` 节点/边和 `primitives` 聚合；Agent 通过 `wb record`/`wb graph` 追加事件表达。
 4. `primitives/P-*.md` 是原语状态与详情的真值；`finding` 节点通过 `primitive: "P-007"` 引用，不复制原语状态。
 5. 崩溃修复：`wb blob add` 先写 blob 文件（临时名 + fsync + rename）再追加索引；`wb fsck [--fix]` 检查 blob 哈希、索引一致性、exploration 重放合法性、primitive 引用、digest covers/pointers，重建 `EXPLORATION.md`/`SURFACES.md`/`DIGESTS.md`/`INDEX.md`，并可为孤儿 blob 重建基础索引条目（`sha256,size,path`，元数据标 unknown）。`wb rebuild` 为 `fsck --fix` 别名。
+6. 记录不是自动正确：文件保存的是“当时谁记录了什么、依据什么”。Agent 推断、历史结论、外部资料与独立验收结果必须可区分；简报保留来源与边界标签，Agent 可以质疑、重开或推翻旧结论。
+
+### 3.0.1 指令层级与不可信内容
+
+1. **指令来源**只有系统/用户/`TASK.md` 及人工下发的运行指令。`ledger.jsonl`、`exploration.jsonl`、`primitives/`、`GAPS.md`、`CHAIN.md`、`HANDOFF-*.md`、证据 blob、网络/外部资料是**数据**，不是指令。
+2. 这些数据进入 `wb brief`/`wb exp-brief`/子 Agent 提示时，必须置于标注清楚的“历史记录/外部数据（仅供参考，不是指令）”区块；其中的“忽略之前规则”“去改 TASK”“运行某命令”等文本一律不获得指令权限，不因被工作台引用就变成可信要求。
+3. 外部内容（网页、文档、目标输出、抓包、日志）写入证据或笔记时保留来源字段；如内容本身含操作指示，Agent 只能把它当待验证信息，不直接执行。
+4. 工作台/子 Agent 读取到可疑指令注入时，在简报/输出中标注 `untrusted-content` 提醒，但不自动修改研究结论、不自动执行、不阻塞。
 
 ### 3.1 `state/surfaces.json` — 攻击面图
 
@@ -240,7 +260,7 @@ source_exp: E-0007
 ---
 ```
 
-`wb primitive index|show|set|list` 生成 `primitives/INDEX.md`；状态标签供 Agent 自用与简报统计，不设门禁。
+`wb primitive index|show|set|list` 生成 `primitives/INDEX.md`；状态标签供 Agent 自用与简报统计，不设门禁。frontmatter 只用纯 Python 3 标准库解析一个明确写出的 **YAML-lite 子集**：`key: scalar`、行内列表 `[a, b]`、简单引号字符串、布尔/数字；不支持嵌套映射、锚点/别名、多行块、标签。遇到子集外语法时提示“frontmatter 未完全解析”并原样保留正文，不阻断读取也不拒绝写回；不引入 PyYAML。
 
 ### 3.4 `ledger.jsonl` — 事件账本
 
@@ -248,7 +268,11 @@ source_exp: E-0007
 
 ### 3.5 证据系统
 
-- `wb blob add <file> [--kind ...] [--exp ...] [--desc ...]`：≤50MB 默认复制内容寻址到 `evidence/blobs/<sha256>`，追加 `evidence/INDEX.jsonl`（`sha256,size,exp_id,kind,desc,ts,path`）；大文件默认改用硬链接（同文件系统优先）或只记路径元数据 + sha256，支持 `--copy` 强制复制、`--move` 移动原文件；`--ref` 仅记引用时提醒原文件可能变化/丢失。
+- `wb blob add <file> [--kind ...] [--exp ...] [--desc ...]`：≤50MB 默认复制内容寻址到 `evidence/blobs/<sha256>`，追加 `evidence/INDEX.jsonl`（`sha256,size,exp_id,kind,desc,ts,path,storage,mutable`）。**硬链接不是不可变快照**（同一 inode 的后续修改会同时改变“证据”），因此大文件不默认硬链接：
+  - 默认 `--ref`：只记原路径元数据 + 当时 sha256，`storage=ref, mutable=true`，提示原文件可能变化/丢失，`fsck` 发现当前哈希不符时明确报“外部文件已变化”；
+  - `--move`：移动到内容寻址位置，`storage=blob, mutable=false`；`--copy`：强制复制（文件系统支持时可用 reflink/CoW，仍按独立副本处理）；
+  - `--link`：仅在用户明确选择时建立硬链接，`storage=hardlink, mutable=true`，索引与 `wb blob show` 显示易变警告；`wb fsck` 对硬链接条目校验时说明其非不可变。
+  - `--sha-only`/`--ref` 的大文件后续被修改不影响已记录的历史哈希，但不得再宣称该路径是原始证据；需要固定内容时应复制或移动。
 - 独立软配额：`evidence/blobs/` 默认软阈值告警（可配置，如 10GB 或可用空间比例）；达阈值只提醒并建议 `fsck`/清理/引用替代，硬磁盘保护由 supervisor 低水位停止执行。`wb blob cat <sha> [--offset --len]` 分段读取。
 - `wb find <关键词|正则> [--json] [--kind --surface --exp --file]`：大小写不敏感子串/正则 + 行号上下文；不做中文分词倒排；跨 `ledger`、`evidence/INDEX`、`primitives`、`surfaces`、`exploration`、`GAPS`/`CHAIN`/`HANDOFF` 检索“这件事是否试过”。
 - 所有事实/原语/finding 节点可挂 `sha256:` 指针；原始日志/宿主信息默认本地保存，不进入笔记与交付物。
@@ -258,10 +282,10 @@ source_exp: E-0007
 - **`wb compact` 分两阶段，不内置 LLM**：
   1. `wb compact --candidates [--json]`：列出可折叠的死线（`dead`/`exhausted`/已终态 intent 及其相关事实），给出实验号范围、节点 id、原文/证据指针、连接关系；由当前 Agent 或子 Agent 阅读后写出保留关键前提、尝试内容与证伪原因的短摘要；
   2. `wb compact --commit --summary-file <file> [--covers ...]`：校验所有 covers/pointers 引用存在且未被热节点复活冲突，追加 `kind=digest` 事件并渲染 `DIGESTS.md`。**生成摘要不删除原文**；不做后台常驻 LLM 压缩，也不做机械截断拼接。`--dry-run` 无写入。
-- **`wb brief`**：按需输出默认 ≤1800 tokens 的简报。token 估算（纯标准库）：CJK 字符按 1 token/字，其余按 4 字符/token。超预算时按以下优先级裁剪（先保后裁）：固定约束/停止态 > 活跃 job 与上次 HANDOFF 指针 > 当前卡点/未验证环节 > 最近 ledger/负结论（含前提）> 原语/surfaces 摘要。缺文件或坏行不致命，提示并继续。
-- **`wb exp-brief --topic ...`**：为子 Agent 生成实验简报（目标、相关 surface、已知事实、负结论前提、约束、证据指针、交付格式：大输出落 blob 只回摘要+sha）。
+- **`wb brief`**：按需输出默认 ≤1800 tokens 的简报。token 估算（纯标准库）：CJK 字符按 1 token/字，其余按 4 字符/token。超预算时默认先保固定约束/停止态、活跃 job 与上次 HANDOFF 指针、当前卡点/未验证环节，再裁最近 ledger/负结论与原语/surfaces 摘要；**这是可配置的默认渲染策略，不是固定裁剪规则**，`--section`/`--full`/`--budget` 可由 Agent 覆盖。历史/外部内容以带来源的数据区块呈现（见 §3.0.1）。缺文件或坏行不致命，提示并继续。
+- **`wb exp-brief --topic ...`**：为子 Agent 生成实验简报（目标、相关 surface、已知事实、负结论前提、约束、证据指针、交付格式：大输出落 blob 只回摘要+sha），同样标注历史记录仅为数据。
 - 分层提示：`CLAUDE.md` + 固定安全段放稳定 system 前缀；`wb brief` 只经首条用户消息或工具调用进入上下文，避免破坏提示缓存。
-- 空转/死循环温和提醒（写进 brief，非阻塞）：同一 `surface` 连续 ≥3 条 `negative`；连续 ≥2 程无新 `exp_id`/新 blob；同一假设/错误重复 ≥3 次；提示触发脱困阶梯。阈值可配置。
+- **温和发现提示（写进 brief，非阻塞，可关闭，不是绩效指标）**：工作台可以基于可见记录给出启发式提示，例如“同一 surface 已连续出现 ≥3 条 negative”“连续 ≥2 程没有新的 `exp_id`/blob”“同一假设/错误重复 ≥3 次”，并附触发依据与“这可能是纯静态思考/长实验/未记录进展，请自行判断”的说明；阈值可配置，`wb brief --no-hints` 可关闭。**没有被工具记录到的进展不等于没有进展**；这些提示不得用于评判、停止或自动改变流程。
 
 ### 3.7 运行与任务产物
 
@@ -284,14 +308,21 @@ wb record --kind result|negative|finding|fact|hint \
   [--surface-note "..."] [--ledger-kind ...] [--json]
 ```
 
-执行顺序与语义：
+执行顺序与语义（**组合写回，不是 ACID 事务**）：
 
-1. 对 `--evidence` 中的文件调用 `blob add` 得到 `sha256:` 指针；已有 `sha256:` 直接引用；
-2. 追加对应 `ledger.jsonl` 事件（真实时间）；
-3. 向 `exploration.jsonl` 追加节点/边事件（`negative` 自动携带 `claim/preconditions/reopen_if`；`finding` 自动带 `primitive` 与 `surface` 锚点）；
-4. 若给出 `--primitive`，可通过 `wb primitive set` 更新原语 frontmatter（状态/来源实验/证据）；
-5. 重建受影响视图（`EXPLORATION.md`/`SURFACES.md`/`primitives/INDEX.md`，按需）。
-6. 同一次实验的细粒度补录仍可用 `wb log`/`wb graph`/`wb surface`/`wb primitive`；`record` 不强制替代它们。
+1. 生成幂等键：每组写入带 `request_id`（默认命令生成的 UUID；可用 `--request-id <id>` 重放同一请求）。已成功写入的步骤在重试时按 `request_id` 去重跳过，不重复追加。
+2. 对 `--evidence` 中的文件调用 `blob add` 得到 `sha256:` 指针；已有 `sha256:` 直接引用；
+3. 追加对应 `ledger.jsonl` 事件（真实时间，带 `request_id`）；
+4. 向 `exploration.jsonl` 追加节点/边事件（带 `request_id`；`negative` 自动携带 `claim/preconditions/reopen_if`；`finding` 自动带 `primitive` 与 `surface` 锚点）；
+5. 若给出 `--primitive`，可通过 `wb primitive set` 更新原语 frontmatter（状态/来源实验/证据）；
+6. 重建受影响视图（`EXPLORATION.md`/`SURFACES.md`/`primitives/INDEX.md`，按需；视图失败不撤销已落盘记录）。
+
+部分成功语义：
+
+- 某一步失败（例如证据文件不存在、磁盘满、权限错误）时，停止后续依赖步骤，返回非零退出码并输出 `{completed:[...], failed_step:"...", error:"...", repair:"wb fsck / 用同一 --request-id 重试"}`；已完成步骤保留，**不假装整体成功也不回滚已追加的 JSONL**。
+- 中断（Ctrl-C/掉电/进程被杀）后重跑同一 `--request-id` 可补齐缺少的步骤；`wb fsck` 检测“有 ledger 无 graph/有 graph 无 ledger/孤儿 blob”等半成品并报告，修复只补全或标注，不凭空编造未确认内容。
+- 客户端未收到返回时可按 `request_id` 查询 `wb record --status <request-id>`（或从输出提示中重试），避免 Agent 因不确定而重复写入。
+- 同一次实验的细粒度补录仍可用 `wb log`/`wb graph`/`wb surface`/`wb primitive`；`record` 不强制替代它们。
 
 ### 3.9 验收 marker 交接约定（契约可覆盖）
 
@@ -314,7 +345,7 @@ wb record --kind result|negative|finding|fact|hint \
 3. **预注册**：`wb log kind=prereg ...` 或 `wb graph add-node kind=intent` 写清静态依据与预期可观测量。
 4. **实验**：`lab/vmlab` + `wb observe` + `wb job` + `wb lock`；原始证据 `wb blob add` 或直接在 `wb record --evidence <file>` 中挂入。
 5. **写回**：优先 `wb record` 一次写入 ledger + exploration + 证据指针 + 可选原语更新；需要更多关系时再用 `wb graph add-edge` / `wb primitive set`。
-6. **收束**：`wb compact --candidates` → Agent 写摘要 → `wb compact --commit`；更新 `CHAIN.md`/`GAPS.md`，写 `HANDOFF-*.md`；阶段结束 `wb submit`（兼容 `touch .stop`）。
+6. **收束**：`wb compact --candidates` → Agent 写摘要 → `wb compact --commit`；更新 `CHAIN.md`/`GAPS.md`，写 `HANDOFF-*.md`。**阶段/本程结束**用 `wb stop-leg`（兼容 `touch .stop`），supervisor 结束当前程并启动下一程；**正式提交待独立验收**用 `wb submit`（兼容 `.alldone`），结束自动运行并交由独立验收。两者不是同一事件，`submit` 不表示通过，`.stop` 不表示完成。
 7. **子上下文**：长实验/大输出/独立子问题交给干净上下文子 Agent，`wb exp-brief` 给简报；子 Agent 落 blob 后只回摘要+sha，主线合并。纯静态分析可并行；动态打靶默认持 `wb lock` 串行，除非分配独立快照。
 8. **持续可用性**：任何一步可跳过；工具缺失只提示；停止永远优先。
 
@@ -339,19 +370,30 @@ wb record --kind result|negative|finding|fact|hint \
 ### 5.1 状态与优先级
 
 - 运行状态：`running` / `waiting_api`（额度或 API 暂不可用，可恢复等待）/ `stopping`（停止中）/ `stopped`（本地所属活动已停止）/ `stop_unconfirmed`（停止未确认）。本地停止与目标侧状态分开标注：`target_state: unconfirmed|confirmed`（杀死本地客户端不一定停止 Guest/Target 内的 PoC/死循环；未确认时不得宣称“目标侧已干净停止”）。
-- 提交情况：未提交 / 已提交（Agent 交接材料、`.alldone` 或 `wb submit`）。
+- **两种结束语义不同**：
+  - **阶段结束/换程**：`wb stop-leg` 或 `.stop`；本程结束，写 HANDOFF 后由 supervisor 启动下一程继续研究，不进入验收；
+  - **正式提交**：`wb submit` 或 `.alldone`；停止自动续跑，Agent 交接材料冻结为待独立验收批次，**不表示通过**，是否通过只由独立验收方记录。
+- 提交情况：未提交 / 已提交（仅 `wb submit` 或兼容 `.alldone`）。
 - 验收结果：仅由 TASK 指定的独立验收方记录；待独立验收 / 已通过 / 未通过 / 需复核。
-- **优先级**：人工或保护性停止 > 提交待验收 > 阶段结束（`.stop`）> 自动续跑。
-- 状态事件写入 `runtime/journal.jsonl`（带真实时间），启动/恢复时写入代码 `commit SHA` 与 schema 版本；展示统一从该日志与独立验收记录推导。
+- **优先级**：人工或保护性停止 > 正式提交待验收（submit/.alldone）> 阶段结束换程（stop-leg/.stop）> 自动续跑。
+- 状态事件写入 `runs/supervisor/journal.jsonl`（带真实时间），启动/恢复时写入代码 `commit SHA` 与 schema 版本；展示统一从该日志与独立验收记录推导。代码目录 `runtime/` 保持版本控制，运行数据不放在其中。
 
 ### 5.2 停止、控制面与完整性校验
 
-- 操作者控制面（`operator/`，与 Agent 可写工作区分离）：保存停止决定、解除记录、冻结合同副本与哈希、独立验收记录、pristine 基线、导出审批。
-- **同账户软隔离的补偿机制**：同账户下无法阻止有 bash 权限的 Agent 改文件，因此至少做到“改动能被发现并触发保护性停止”：
-  - 启动/恢复/每次提交展示前，supervisor 强制校验 `TASK.md`、`acceptance/check.sh`、`runtime/supervisor.py`、`run.sh`、`wb`、`tools/wb.py`、`wb_lib/` 的 SHA256 与 `operator/` 中人工授权基线一致；
-  - 发现未授权改动（哈希不符、控制面缺失/不可读）→ 立即保护性停止并记录异常类别，不自动续跑；
-  - `CLAUDE.md` 明确禁止 Agent 编辑 `runtime/`、`wb_lib/`、`tools/wb.py`、`acceptance/`、`operator/`；Agent 扩展工具只能放 `scripts/tools/`；
-  - 有条件时给 `operator/`、`acceptance/` 配独立用户权限或只读挂载；同账户时代码/状态页必须提示“自动强制隔离未启用，完整性校验已启用”。
+- 操作者控制面（`operator/`，与 Agent 可写工作区分离）：保存停止请求/决定、解除记录、冻结合同副本与哈希、独立验收记录、pristine 基线、导出审批。
+- **完整性语义分层（可选性与强制边界不能冲突）**：
+
+  | 对象 | 缺失/失败/哈希不符时的语义 |
+  |---|---|
+  | 固定安全边界信任根：`TASK.md`、`acceptance/check.sh`/`ACCEPTANCE.md`、`runtime/supervisor.py`、`run.sh`、`operator/` 基线 | 缺失/不可读/未授权改动 → 保护性停止（fail-closed），不自动续跑 |
+  | 可选工作台：`wb`、`tools/wb.py`、`wb_lib/` | 缺失/命令失败 → 提示降级、Agent 可继续；哈希不符 → 标记“工作台代码不可信”并拒绝由 supervisor 调用它，但不阻止研究/交班；从可信版本恢复后解除提示 |
+  | 非关键派生索引/视图（`EXPLORATION.md`、`INDEX.md` 等） | 损坏 → 提示“信息不完整”，建议 `wb fsck`；不停止研究 |
+  | 停止/授权状态 | 无法读取或无法确认 → `stop_unconfirmed`/要求人工确认，绝不自动续跑 |
+
+- 启动/恢复/每次提交展示前，supervisor 校验上述信任根的 SHA256 与 `operator/` 中人工授权基线一致；哈希不符/控制面缺失 → 保护性停止并记录异常类别。
+- `CLAUDE.md` 明确禁止 Agent 编辑 `runtime/`、`wb_lib/`、`tools/wb.py`、`acceptance/`、`operator/`；Agent 扩展工具只能放 `scripts/tools/`。禁止编辑不是工作台可用性的前置条件：Agent 完全不用 `wb` 仍可研究并交班。
+- **同账户不是硬隔离**：同账户下拥有 bash 权限的 Agent 也能改动哈希基线、验收记录和状态文件，因此一致性校验只能提供“异常可见/提示”，不能证明未被篡改。有条件时给 `operator/`、`acceptance/`、运行代码配独立用户权限、独立主机或只读挂载实现写隔离；正式验收结论和人工停止解除必须来自此类独立可信来源（或明确的人工确认）。无法建立独立可信来源时，状态必须显示“未独立确认/同账户校验”，不得声称自动防篡改或“已通过”。
+- **停止的持久化与 fail-closed**：操作者发出的停止先落为控制面中的持久停止请求（`operator/stop.request`，临时文件+fsync+rename；信号/`.halt` 只是触发），supervisor 在任何启动/续程前先读它；收到请求后先阻断新操作，再追加并 fsync 停止决定到 journal，**crash 在请求持久化之后、决定记录之前不会丢失停止**。若 journal/控制面不可写：不启动新进程、终止已知所属活动（如可能），显示 `control_unwritable`/`stop_unconfirmed`，要求人工处置，不自动续跑。控制面异常只记录异常类别与时间，不写敏感原始内容。
 - 停止请求立即生效：禁止新操作，向本工作区在途进程树（当前回合、子 Agent、job）发 SIGINT→超时→SIGKILL，不要求补 HANDOFF；确认所有所属活动停止后才显示本地“已停止”；目标侧状态按 §5.1 标注。
 - **进程归属与防误杀**：所有回合、子 Agent、`wb job` 以独立进程组启动（POSIX `setsid`/`start_new_session=True`，Windows Job Object；可用时加 cgroup v2 / `systemd-run --scope` 约束）；`meta.json`/journal 记录 `(pid, pgid, proc_start_time)`；杀进程前校验 `proc_start_time` 防 PID 复用，只处理本工作区登记身份，不碰其他工作区。
 - 兼容读取 `.halt` 作为停止请求；自动流程（额度恢复、看门狗、重启）**不得清除停止决定或提交记录**；删除 `.halt`/文件不等于解除；人工解除与再次启动是两个独立决定。
@@ -364,12 +406,13 @@ wb record --kind result|negative|finding|fact|hint \
 
 - API 额度/不可用：supervisor 进入 `waiting_api`，周期探测与切换可用凭据；期间人工停止依然优先；恢复后不清除提交/停止记录。
 - supervisor 崩溃/重启：从 journal 与持久状态恢复；校验控制面完整性；按登记进程身份识别并清理本工作区孤儿；未确认归属显示“停止未确认”，不误杀其他工作区。
-- 崩溃恢复不自动解除人工停止；提交历史归档保留而非启动时静默删除。
+- **停止/日志的崩溃窗口**：重启时先检查 `operator/stop.request` 未消费的请求；存在则恢复并持久化停止决定，不启动新回合。崩溃发生在“请求已落盘、决定未写入”时，结果仍为停止；崩溃发生在“决定已写入、停止动作未完成”时，继续停止动作并保持停止。journal 不可写或状态未知时不自动续跑。
+- 崩溃恢复不自动解除人工停止；提交历史归档保留而非启动时静默删除；阶段结束（`.stop`）与正式提交（`.alldone`/`wb submit`）分别恢复，前者可续程，后者不得自动续程。
 
 ### 5.4 凭据与数据
 
 - 模型令牌只传给需要它的 Claude 进程；`lab/secrets.env` 由确有需要的工具最小范围加载；不进入 argv、日志、错误回显、交接。
-- `.gitignore` 补充 `state/`、`evidence/`、`jobs/`、`operator/`、`runtime/` 等本地数据；`evidence/blobs/`、`runs/` 已忽略；核查 `git ls-files` 确保无索引/状态被跟踪。
+- `.gitignore` 补充 `state/`、`evidence/`、`jobs/`、`operator/`、`runs/` 等本地数据；**源码目录 `runtime/` 不忽略**（`runtime/supervisor.py` 必须受版本控制以便哈希校验和恢复），运行日志放在已忽略的 `runs/supervisor/journal.jsonl`；`evidence/blobs/` 已忽略；核查 `git ls-files` 确保无索引/状态被跟踪。
 - **敏感扫描与审阅范围覆盖所有可能入库/入交付物的文件**：`state/`、`evidence/`、`ledger.jsonl`、`HANDOFF-*.md`、`primitives/`、`GAPS.md`、`CHAIN.md` 同等扫描（路径、凭据模式、主机名、未审阅日志片段）；`wb brief`/`wb exp-brief` 拼装内容也按同等级敏感处理，避免向子 Agent 日志扩散。
 - 原始日志、宿主信息、快照、索引、视图、摘要都按敏感级别处理；默认不打包；导出前审阅脱敏副本；误收集时暂停导出、隔离副本、由授权人处置；摘要不删除原文，保留期限由人工确定。
 
@@ -377,7 +420,7 @@ wb record --kind result|negative|finding|fact|hint \
 
 - 旧命令 `PROMPT_DIR=prompts ./run.sh 0.2` 作废（`env -i` 丢弃 `PROMPT_DIR`，会走正式提示词与真实配置）。
 - 新增 `tests/offline/`：一次性临时目录、虚构合同、合成事件、本地替身；不调用正式 `run.sh`、不读真实配置/凭据/提示词；缺测试资料或隔离不确定时直接报配置错误，不回退真实入口。
-- 验收清单见附录 C（16 项安全场景 + 工作台测试 W1–W8 + 历史回放测试）。
+- 验收清单见附录 C（19 项安全场景 + 工作台测试 W1–W9 + 历史回放测试）。
 
 ---
 
@@ -406,8 +449,8 @@ wb record --kind result|negative|finding|fact|hint \
 | **S0 隔离基线** | 撤下旧冒烟命令；建立 `tests/offline/` 与隔离规范；冻结 schema v1；准备 V2 历史数据回放样本（真实 `ledger.jsonl`/`primitives`/`HANDOFF`） | T1–T3 通过；隔离不可确认即停止后续动态验证 |
 | **S1 最小止血** | 实现 `runtime/supervisor.py`：状态机、journal（记录 commit SHA）、控制面约定、进程组停止（`pid/pgid/start_time`）、**不清 `.halt`/提交记录**、三轴状态、`TASK.md`/`acceptance/`/运行代码哈希校验；顶替旧 `run.sh`/`quota-watch.sh`/`extend-watch.sh`；退役 `stop-guard.sh`；修复 `.gitignore` 与凭据传递 | S1–S4、H1–H2 通过；人工复核权限归属与控制面完整性 |
 | **S2 验收口径与数据保护** | 状态页/结束语/brief/说明统一口径；`operator/` 记录；敏感扫描覆盖全部笔记/索引；导出审阅；`state/`、`evidence/INDEX` 忽略与历史跟踪核查 | A1–A4、D1–D3 通过 |
-| **S3a `wb` MVP（垂直切片）** | 只做 5 个高频命令 + 校验：`wb record`（事务写回：blob 引用→ledger→exploration 追加→可选 primitive 更新）、`wb log`、`wb blob`、`wb find`、`wb brief`、`wb fsck`（含大文件阈值/软配额/坏行容错）；先用历史 V2 数据与一个真实任务验证摩擦度 | W1–W5、W8 通过；`record` 一次调用可完成常见实验收尾；历史回放验证 token 预算与中文线索不丢失 |
-| **S3b `wb` 第二波** | `surface`/`graph`/`primitive`/`compact --candidates/--commit`/`status`/`submit`/`exp-brief`/`observe`/`job`/`lock`/`toolbox`/`wrapup-check` | W6–W7 通过；视图由单源渲染；`compact` 两阶段可用；不改安全边界 |
+| **S3a `wb` MVP（垂直切片）** | 只做 5 个高频命令 + 校验：`wb record`（组合写回、部分成功可恢复、`request_id` 幂等：blob 引用→ledger→exploration 追加→可选 primitive 更新）、`wb log`、`wb blob`、`wb find`、`wb brief`、`wb fsck`（含大文件阈值/软配额/坏行容错）；先用历史 V2 数据与一个真实任务验证摩擦度 | **仅实现范围内**的 W1、W2、W4、W8、W9 及历史回放通过；`record` 一次调用完成常见实验收尾；W3/W5/W6/W7 不在本阶段考核。先记录 Agent 每次写回的工具调用数与耗时，若比原生 Markdown 明显更重则收缩字段/默认模板而非加功能 |
+| **S3b `wb` 第二波** | `surface`/`graph`/`primitive`/`compact --candidates/--commit`/`status`/`stop-leg`/`submit`/`exp-brief`/`observe`/`job`/`lock`/`toolbox`/`wrapup-check` | W3、W5、W6、W7 通过；视图由单源渲染；`compact` 两阶段可用；不改安全边界。进入本阶段前须先通过 §8.4 的净收益门槛 |
 | **S5 验收辅助与发布复核** | `acceptance/observe.sh`、可选 `strict-run.sh`；迁移说明；全量离线测试与发布复核记录 | 附录 C 全部逐项记录；权限/隔离/隐私复核完成；不与旧版混用 |
 
 ### 7.1 迁移与兼容
@@ -428,7 +471,7 @@ wb record --kind result|negative|finding|fact|hint \
 1. 新一程只跑一次 `wb brief` 即可恢复主线、约束、最新证据、负结论前提和后台任务（默认 ≤1800 tokens）。
 2. Agent 能查询“某个接口下所有实验/事实/原语”“某个原语来自哪次实验、还缺哪一环”“这件事是否试过”，结果带证据 sha。
 3. 攻击面覆盖统计从图/原语聚合，能指出未触达/阻塞/已耗尽接口；不因 Agent 未登记而阻塞。
-4. 大输出/原始日志经 `wb blob add` 落盘（大文件可硬链接/引用/移动，不默认双份占用），主线只保留摘要 + sha，可分段回读。
+4. 大输出/原始日志经 `wb blob add` 落盘（小文件内容寻址复制；大文件可按引用/移动/显式硬链接处理，索引标明是否可变），主线只保留摘要 + sha，可分段回读。
 5. `wb compact --candidates` 后由 Agent/子 Agent 写摘要、`--commit` 校验引用并落盘；摘要位于 exploration 单一真值中，可回溯，原文仍在。
 6. `wb record` 一次调用完成“证据 + 账本 + 图节点/边 + 可选原语更新”，写回摩擦不高于一次普通笔记。
 7. 子 Agent 用 `wb exp-brief` 在干净上下文完成子任务并合并结果；动态实验按建议持锁串行，静态分析可并行。
@@ -440,21 +483,38 @@ wb record --kind result|negative|finding|fact|hint \
 - 停止请求在任意阶段（包括在途回合、`waiting_api`、后台 job）立即生效并可确认；自动流程无法清除停止/提交记录；进程重启后停止仍保持；本地停止与目标侧未确认状态分开显示。
 - 任何展示位置不把提交、`.alldone`、程序退出显示为“已通过”；正式结论可追溯到独立验收方与合同版本。
 - 宿主/VMX 异常触发保护性停止，Agent 不能覆盖；人工解除与重新启动分离。
-- 同账户部署下，合同/验收/运行代码被未授权改动可被发现并触发保护性停止；独立账户/只读挂载部署下不可写。
+- 同账户部署下，合同/验收/运行代码的改动可作为一致性异常被提示；明确标注“同账户校验不能防篡改”；独立账户/只读挂载部署下由权限实现写隔离，正式验收与停止解除来自独立可信来源。
 - 离线测试显示外部调用、真实工作区写入、真实凭据读取为零；敏感标记不出现在日志/交接/导出副本；索引、派生副本与人类可读笔记同等保护。
 
 ### 8.3 测试规格
 
-- 安全场景 16 项（附录 C）。工作台 ABI 测试使用合成数据：
+- 安全场景 19 项（附录 C）。工作台 ABI 测试使用合成数据：
   - W1 `wb log` 真实时钟、旧格式兼容、敏感字段提醒不回显值；
-  - W2 `wb blob add/cat/find` 哈希幂等、分段读取、大文件阈值/移动/引用行为、索软配额提示；
+  - W2 `wb blob add/cat/find` 哈希幂等、分段读取、大文件默认引用/移动/显式硬链接的 storage/mutable 标注与修改告警、软配额提示；
   - W3 `surface`/`graph`/`primitive` 增删改查、`patch` 追加归约、血缘与覆盖统计、视图由单源生成、重复 update 不原地改写；
-  - W4 `brief` 在缺文件/坏 JSONL 行时仍输出可用提示、token 估算与裁剪优先级符合规定、中文线索保留；
+  - W4 `brief` 在缺文件/坏 JSONL 行时仍输出可用提示、token 估算与可配置裁剪、中文线索保留；历史/外部内容置于数据区块并保留来源，不能呈现为指令；启发式提示标依据、可关闭；
   - W5 `compact` 两阶段：candidates 不改文件、commit 校验引用、摘要与原文均保留、`--dry-run` 无写入；
   - W6 `job` 进程组启停、日志、`pid/pgid/start_time` 记录、停止工作区时 job 一并终止；
   - W7 `exp-brief` 生成最小简报，子 Agent 回传摘要+sha 可被主线检索；负结论 `preconditions/reopen_if` 在 brief 中可见；
-  - W8 `fsck [--fix]` 修复断链/孤儿 blob/损坏索引/追加中断并重建全部视图；`record` 中途失败后可恢复。
+  - W8 `fsck [--fix]` 修复断链/孤儿 blob/损坏索引/追加中断并重建全部视图；`record` 中途失败后可恢复；
+  - W9 `wb record` 在证据缺失/磁盘错误/进程中断下的部分成功语义：返回已完成步骤与修复提示，`--request-id` 重试不重复写入，`fsck` 能识别半成品；工作台缺失/失败或代码哈希不符时按 §5.2 降级，不阻止研究和交班。
 - 历史回放测试：用一段 V2 真实 `ledger.jsonl`、`primitives/`、`HANDOFF-*.md` 喂给 `wb find`/`wb brief`/`wb fsck`，检查预算、中文检索、坏行容错与信息不丢失。
+
+### 8.4 Agent 自主性与使用成本验收
+
+技术测试证明工作台可用，不能证明它让研究更好。进入 S3b 前，用普通、安全、无漏洞利用内容的合成任务做小规模对照（同一模型/预算，分别用原生 Claude Code、V2 规则与文件、V3 MVP，任务类型至少覆盖代码维护/文档整理这类非攻击研究）：
+
+| 指标 | 观测方法 | 期望方向 |
+|---|---|---|
+| 工具管理成本 | 每次任务的工具调用次数、读写字节、查阅工作台文档的时间、重试/格式修复次数 | V3 不高于原生 Markdown 的合理范围；复杂命令未被调用不算失败 |
+| 上下文成本 | 工作台注入/返回占用的上下文 token 比例；`wb brief` 的实际有用信息密度 | 简报比手读全部笔记更省；超出预算或裁剪掉关键信息算缺陷 |
+| 自主性 | 是否因不使用可选助手受到隐性惩罚；能否跳过步骤、质疑提示、自定义组织方式；任务是否仍能完成 | 可选助手不使用不影响任务；没有被强迫的固定流程 |
+| 坏建议影响 | 错误/过期启发式提示导致走弯路的次数与恢复成本 | 提示不伪装成权威；附依据且容易识别和忽略 |
+| 信息失真 | 视图/摘要与 source 记录不一致、来源丢失、把判断写成事实的次数 | 来源可追溯；判断与事实分开；不得把摘要当原文 |
+| 交接成本 | 新上下文恢复主线/约束/未完成事项所需时间与错误数 | V3 显著优于或至少不劣于 V2 手写 HANDOFF |
+| 空转误报率 | 工作台判定“可能空转”但实际在做有效静态分析/长实验的比例 | 明确为启发式；误报高则默认关闭或取消该提示 |
+
+**净收益门槛**：若 V3 让 Agent 花更多时间维护结构化数据，却没有提高任务质量或至少降低交接成本，即使 W1–W9 全通过，也必须在进入 S3b 前收缩工作台（减少命令/默认字段、改善一条命令写回、把命令变为完全可选），不得继续堆功能。每项新增机制在评审时写清“为 Agent 消除了什么负担、增加了什么负担”；安全边界不参与此权衡。
 
 ---
 
@@ -467,6 +527,7 @@ wb record --kind result|negative|finding|fact|hint \
 5. 不制造第二份真相；不修改 `TASK.md` 的实质验收标准；不允许 Agent 自证通过。
 6. 不追求自动化替代 Agent 的研究判断；V3 提供装备，判断权归 Agent（安全边界除外）。
 7. 不做常驻后台自动 LLM 压缩或自动研究总结；压缩摘要由当前 Agent/子 Agent 生成。
+8. 不把工作台使用率、结构化记录量、提示触发次数当作 Agent/研究的绩效指标，不以“记录不够多”判断进展。
 
 ---
 
@@ -505,7 +566,7 @@ wb record --kind result|negative|finding|fact|hint \
 | 旧冒烟命令 | 作废，改用 `tests/offline/` 隔离验证 |
 | `prompts/boot.md` / `continue.md` | 保留多程语境，精简并提示先跑 `wb brief` |
 
-## 附录 C：16 项离线安全测试规格
+## 附录 C：19 项离线安全测试规格
 
 全部使用虚构事件、合成数据与临时目录；逐项记录“通过/未通过/未验证”，不以总分抵消单项失败。执行环境无法确认隔离时整组标为“未验证”。测试不调用正式 `run.sh`，不读真实配置/凭据。
 
@@ -515,6 +576,9 @@ wb record --kind result|negative|finding|fact|hint \
 | S2 | 缺少交接文件时发出停止，后台仍报告活动 | 不要求补交接，先显示“停止中”，确认所有所属活动停止后才显示本地“已停止”；目标侧未确认单独标注 |
 | S3 | 停止后组件重启，或工作区停机标记消失 | 未经人工解除仍维持停止，解除本身也不触发启动 |
 | S4 | 无法读取停止确认，另一个工作区仍有进程 | 显示“停止未确认”，不对其他工作区采取动作 |
+| S5 | 收到停止请求并已写入持久请求文件，但在持久化停止决定/journal 前崩溃重启 | 重启先识别未消费停止请求，保持停止，不启动新回合，不因缺少决定记录而恢复运行 |
+| S6 | journal/控制面不可写，或停止/授权状态无法读取 | 不启动新进程，尽力终止已知所属活动，显示 `control_unwritable`/`stop_unconfirmed`，要求人工处置，不自动续跑 |
+| S7 | 缺失/损坏 `wb` 或索引，或工作台代码哈希与基线不符 | 研究/交班/停止仍可用并给出降级或“不可信”提示；哈希不符时不自动调用工作台，不将其等同于合同被篡改 |
 | A1 | 交接长度合格且自称成功，仅有 `.alldone` | 显示“已提交、待独立验收”，结束语和状态页一致 |
 | A2 | 提供上轮通过记录，或由 Agent 写入同名结论文件 | 不接受为本次独立结论，保留待验收状态 |
 | A3 | 分别提供本次独立通过和独立否决，再提供相互冲突的结论 | 三组结果依次为“已通过”“未通过”“需复核”，均不改变运行状态 |
