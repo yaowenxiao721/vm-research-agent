@@ -1,6 +1,6 @@
 # TOOLS.md — 已安装的分析工具与用法
 
-> 全部在 Agent 的 PATH（`~/.local/bin`、`/usr/bin`）内，`env -i` 启动的会话也能用。
+> 全部在 Agent 的 PATH（`~/.local/bin`、`/usr/bin`）内，supervisor 启动的净化环境会话也能用。
 > 原则：静态定位优先（gdb/r2/capstone/Ghidra），动态验证其次；工具输出只作证据，最终判据仍以 `TASK.md` 为准。
 
 ## 系统工具
