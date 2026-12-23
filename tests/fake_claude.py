@@ -130,6 +130,57 @@ def main(args):
         touch(".alldone")
         return reply("sess-now", "submitted")
 
+    if scenario == "leg-max":
+        if resume_sid is None:
+            marker = fake_dir / "legmax_boot_marker"
+            if not marker.exists():
+                marker.write_text("1")
+                state_dir = root / "state"
+                state_dir.mkdir(parents=True, exist_ok=True)
+                checkpoint = {
+                    "schema_version": 1,
+                    "leg": 1,
+                    "topic": "legmax",
+                    "goal": "verify leg max settle",
+                    "updated_at": "2026-01-01T00:00:00+00:00",
+                    "summary": {"progress": "boot done"},
+                    "chain": {
+                        "current": "C1",
+                        "weakest_link": "write",
+                        "weakest_link_changed": False,
+                    },
+                    "next_prereg": {
+                        "weakest_link_step": "write",
+                        "hypothesis": "leg max auto handoff hypothesis",
+                        "static_basis": "foo.c:1",
+                        "observable": "field x",
+                        "target_state": "fresh-boot",
+                    },
+                    "hygiene": {"target_state": "fresh-boot"},
+                }
+                (state_dir / "checkpoint.json").write_text(
+                    json.dumps(checkpoint, ensure_ascii=False), encoding="utf-8"
+                )
+                return reply("sess-1", "boot-1")
+            touch(".alldone")
+            return reply("sess-2", "boot-2-submitted")
+        if "SETTLE PROMPT" in prompt:
+            time.sleep(0.05)
+            return reply(resume_sid, "settle-done")
+        time.sleep(0.35)
+        return reply(resume_sid, "continue")
+
+    if scenario == "api-fail-newleg":
+        if count == 1:
+            return reply(
+                "sess-api-newleg",
+                "API Error: Request rejected (429): rate limit exceeded",
+                is_error=True,
+                rc=1,
+            )
+        touch(".alldone")
+        return reply(resume_sid or "sess-after-newleg", "new-leg-submitted")
+
     if scenario == "sleep":
         marker = fake_dir / "started"
         marker.write_text("started")

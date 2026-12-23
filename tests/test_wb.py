@@ -460,9 +460,172 @@ class WorkbenchTest(unittest.TestCase):
         self.run_wb("submit")
         self.assertTrue((self.root / ".alldone").exists())
 
+    def test_checkpoint_handoff_and_next_intent(self):
+        missing = self.jrun("checkpoint", "show", "--json")
+        self.assertFalse(missing["exists"])
+        self.assertFalse(missing["valid"])
+
+        first = self.jrun(
+            "checkpoint", "set",
+            "--progress", "补齐写原语",
+            "--conclusion", "E-1 观测到可控写",
+            "--chain-current", "P-001 -> write -> control",
+            "--weakest-link", "write",
+            "--weakest-link-step", "write",
+            "--weakest-link-changed", "false",
+            "--chain-change", "最弱环从 read 推进到 write",
+            "--next-step", "write",
+            "--next-gap", "写宽度不足",
+            "--hypothesis", "出现 width=8 即证明可用",
+            "--static-basis", "foo.c:42 memcpy",
+            "--observable", "bar 字段变化",
+            "--criteria", "连续 3 次可复现",
+            "--next-target-state", "fresh-boot",
+            "--target-state", "fresh-boot",
+            "--evidence", "sha256:abc",
+            "--timebox", "20min 前台",
+            "--json",
+        )
+        self.assertEqual(first["problems"], [])
+        self.assertEqual(first["intent_action"], "created")
+        intent_id = first["intent_id"]
+        self.assertTrue(intent_id)
+        node = self.jrun("graph", "show", intent_id, "--json")["node"]
+        self.assertEqual(node["kind"], "intent")
+        self.assertEqual(node["status"], "open")
+        self.assertTrue(node["next_leg"])
+        self.assertEqual(node["weakest_link_step"], "write")
+        self.assertEqual(node["target_state"], "fresh-boot")
+
+        second = self.jrun(
+            "checkpoint", "set", "--hypothesis", "出现 width=16 即证明可用", "--json"
+        )
+        self.assertEqual(second["intent_action"], "updated")
+        self.assertEqual(second["intent_id"], intent_id)
+        node2 = self.jrun("graph", "show", intent_id, "--json")["node"]
+        self.assertEqual(node2["hypothesis"], "出现 width=16 即证明可用")
+
+        valid = self.jrun("checkpoint", "validate", "--json")
+        self.assertTrue(valid["ok"])
+        self.assertEqual(valid["problems"], [])
+
+        self.jrun(
+            "record", "--kind", "negative", "--surface", "S-001", "--text", "路径 B 不可达",
+            "--preconditions", '{"need":"admin"}', "--reopen-if", "权限模型变化",
+            "--request-id", "req-cp-neg", "--json",
+        )
+        rendered = self.jrun("handoff", "render", "--out", "HANDOFF-test.md", "--json")
+        self.assertTrue(rendered["ok"])
+        text = (self.root / "HANDOFF-test.md").read_text(encoding="utf-8")
+        self.assertIn("自动生成视图", text)
+        self.assertIn("出现 width=16 即证明可用", text)
+        self.assertIn("最弱环是否变化", text)
+        self.assertIn("权限模型变化", text)
+        self.assertIn(intent_id, text)
+        dup = self.run_wb("handoff", "render", "--out", "HANDOFF-test.md", check=False)
+        self.assertNotEqual(dup.returncode, 0)
+        forced = self.jrun("handoff", "render", "--out", "HANDOFF-test.md", "--force", "--json")
+        self.assertTrue(forced["ok"])
+
+        brief = self.run_wb("brief", "--json").stdout
+        brief_text = json.loads(brief)["text"]
+        self.assertIn("structured checkpoint", brief_text)
+        self.assertIn("出现 width=16 即证明可用", brief_text)
+
+        # Incomplete checkpoint is reported, not silently accepted.
+        (self.root / "state" / "checkpoint.json").write_text(
+            json.dumps({"schema_version": 1, "summary": {"progress": "only progress"}}),
+            encoding="utf-8",
+        )
+        invalid = self.run_wb("checkpoint", "validate", "--json", check=False)
+        self.assertEqual(invalid.returncode, 1)
+        payload = json.loads(invalid.stdout)
+        self.assertFalse(payload["ok"])
+        self.assertTrue(any("chain.current" in p for p in payload["problems"]))
+
+    def test_compact_auto_cold_and_expand(self):
+        i_open = self.jrun(
+            "graph", "add-node", "--kind", "intent", "--status", "open", "--text", "活跃探测", "--json"
+        )["node"]["id"]
+        f_cold = self.jrun(
+            "graph", "add-node", "--kind", "fact", "--text", "旧事实 cold", "--json"
+        )["node"]["id"]
+        f_linked = self.jrun(
+            "graph", "add-node", "--kind", "fact", "--text", "活跃链事实 linked", "--json"
+        )["node"]["id"]
+        self.jrun("graph", "add-edge", "--edge", "depends_on", "--from", i_open, "--to", f_linked, "--json")
+        h_cold = self.jrun(
+            "graph", "add-node", "--kind", "hint", "--text", "旧提示 cold", "--json"
+        )["node"]["id"]
+        self.jrun(
+            "graph", "add-node", "--kind", "negative", "--claim", "负结论 protected", "--preconditions", "x",
+            "--reopen-if", "y", "--text", "负结论 protected", "--json",
+        )
+        i_done = self.jrun(
+            "graph", "add-node", "--kind", "intent", "--status", "dead", "--text", "已死探测", "--json"
+        )["node"]["id"]
+        cands = self.jrun("compact", "--candidates", "--json")
+        cold_ids = {c["id"] for c in cands["cold_candidates"]}
+        self.assertEqual(cold_ids, {f_cold, h_cold, i_done})
+        self.assertNotIn(i_open, cold_ids)
+        self.assertNotIn(f_linked, cold_ids)
+
+        auto = self.jrun("compact", "--auto", "--json")
+        self.assertTrue(auto["auto_generated"])
+        self.assertTrue(auto["originals_preserved"])
+        self.assertEqual(set(auto["covers"]), {f_cold, h_cold, i_done})
+        digest_id = auto["digest_id"]
+        digest_node = self.jrun("graph", "show", digest_id, "--json")["node"]
+        self.assertEqual(digest_node["kind"], "digest")
+        self.assertTrue(digest_node["auto_generated"])
+        self.assertTrue((self.root / "state" / "DIGESTS.md").is_file())
+        self.assertEqual(self.jrun("compact", "--candidates", "--json")["cold_candidates"], [])
+
+        expanded = self.jrun("expand", digest_id, "--json")
+        self.assertEqual(set(expanded["covers"]), {f_cold, h_cold, i_done})
+        self.assertEqual({n["id"] for n in expanded["nodes"]}, {f_cold, h_cold, i_done})
+        graph_expand = self.jrun("graph", "expand", digest_id, "--json")
+        self.assertEqual(graph_expand["digest_id"], digest_id)
+        for original_id in (f_cold, h_cold, i_done):
+            self.assertIn(original_id, {n["id"] for n in self.jrun("graph", "show", "--json")["nodes"]})
+
+        not_digest = self.run_wb("expand", f_cold, check=False)
+        self.assertNotEqual(not_digest.returncode, 0)
+
+    def test_fsck_checkpoint_and_digest_advisories(self):
+        self.jrun("record", "--kind", "result", "--text", "有记录但缺 checkpoint", "--request-id", "req-cp-missing", "--json")
+        report = json.loads(self.run_wb("fsck", "--json", check=True).stdout)
+        types = {a["type"] for a in report["advisories"]}
+        self.assertIn("checkpoint_missing", types)
+
+        self.jrun(
+            "checkpoint", "set",
+            "--progress", "完成",
+            "--chain-current", "c1",
+            "--weakest-link", "write",
+            "--weakest-link-step", "write",
+            "--weakest-link-changed", "true",
+            "--hypothesis", "h1",
+            "--static-basis", "foo.c:1",
+            "--observable", "field x",
+            "--next-step", "control",
+            "--next-target-state", "fresh-boot",
+            "--target-state", "fresh-boot",
+            "--json",
+        )
+        report2 = json.loads(self.run_wb("fsck", "--json", check=True).stdout)
+        types2 = {a["type"] for a in report2["advisories"]}
+        self.assertNotIn("checkpoint_missing", types2)
+        self.assertNotIn("checkpoint_incomplete", types2)
+
+        self.jrun("graph", "add-node", "--kind", "digest", "--text", "无 covers 的摘要", "--json")
+        report3 = json.loads(self.run_wb("fsck", "--json", check=True).stdout)
+        types3 = {a["type"] for a in report3["advisories"]}
+        self.assertIn("digest_without_covers", types3)
+
     def test_v32_templates_and_subagent_dedupe_guidance(self):
         version = self.run_wb("--version", check=True).stdout.strip()
-        self.assertEqual(version, "wb v3.2.1")
+        self.assertEqual(version, "wb v3.3")
         templates = REPO / "templates"
         expected = {
             "HANDOFF-TEMPLATE.md": ["预注册草稿", "验收对照", "reopen_if", "收敛审计", "最弱环是否变化", "运行卫生", "fresh-boot"],
@@ -477,7 +640,10 @@ class WorkbenchTest(unittest.TestCase):
         for name in ("v3-recon", "v3-analyst", "v3-verify", "v3-experiment"):
             text = (REPO / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
             self.assertIn("duplicate_of", text)
-        self.assertIn("templates/HANDOFF-TEMPLATE.md", (REPO / "scripts" / "supervisor.py").read_text(encoding="utf-8"))
+        supervisor_text = (REPO / "scripts" / "supervisor.py").read_text(encoding="utf-8")
+        self.assertIn("templates/HANDOFF-TEMPLATE.md", supervisor_text)
+        self.assertIn("VMR_LEG_MAX_SECONDS", supervisor_text)
+        self.assertIn("VMR_API_WAIT_NEW_LEG_SECONDS", supervisor_text)
         claude_text = (REPO / "CLAUDE.md").read_text(encoding="utf-8")
         for needle in ("收敛锁与运行卫生", "最弱环是否变化", "nohup", "fresh-boot", "disk_guard"):
             self.assertIn(needle, claude_text)

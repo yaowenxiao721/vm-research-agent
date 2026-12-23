@@ -66,6 +66,15 @@ class Workspace:
     def cleanup(self):
         self.tmp.cleanup()
 
+    def install_wb(self):
+        shutil.copytree(
+            REPO_ROOT / "wb_lib",
+            self.root / "wb_lib",
+            ignore=shutil.ignore_patterns("__pycache__"),
+        )
+        (self.root / "tools").mkdir(exist_ok=True)
+        shutil.copy2(REPO_ROOT / "tools" / "wb.py", self.root / "tools" / "wb.py")
+
     def env(self, scenario: str, **extra):
         env = os.environ.copy()
         env.update(
@@ -191,8 +200,66 @@ class SupervisorTests(unittest.TestCase):
         self.assertEqual(st["status"], "SUBMITTED")
         self.assertEqual(st["leg"], 2)
         self.assertTrue(st["handoff_missing"])
+        self.assertTrue(st["checkpoint_missing"])
         leg_end = [r for r in self.ws.journal() if r["event"] == "leg_end"][0]
         self.assertFalse(leg_end["data"]["handoff_ok"])
+        self.assertFalse(leg_end["data"]["checkpoint_ok"])
+        self.assertTrue(leg_end["data"]["checkpoint_problems"])
+
+    def test_leg_max_runs_settle_then_forces_new_leg_and_auto_handoff(self):
+        self.ws.install_wb()
+        proc = self.ws.start(
+            "leg-max",
+            VMR_LEG_MAX_SECONDS="0.8",
+            VMR_LEG_SETTLE_TIMEOUT="5",
+        )
+        self.finish(proc, timeout=20)
+        st = self.ws.state()
+        self.assertEqual(st["status"], "SUBMITTED")
+        self.assertEqual(st["leg"], 2)
+        self.assertFalse(st["handoff_missing"])
+        self.assertTrue(st["handoff_auto"])
+        self.assertEqual(st["last_checkpoint"], "state/checkpoint.json")
+        handoff = self.ws.root / st["last_handoff"]
+        self.assertTrue(handoff.is_file())
+        text = handoff.read_text(encoding="utf-8")
+        self.assertIn("自动生成视图", text)
+        self.assertIn("leg max auto handoff hypothesis", text)
+
+        calls = self.ws.calls()
+        resumes = [c["resume"] for c in calls]
+        self.assertIsNone(resumes[0])
+        self.assertIn("sess-1", resumes)
+        self.assertTrue(any("SETTLE PROMPT" in c["prompt_head"] for c in calls))
+        self.assertEqual(resumes[-1], None)  # fresh session on forced new leg
+        events = [r["event"] for r in self.ws.journal()]
+        self.assertIn("leg_settle_start", events)
+        leg_end = [r for r in self.ws.journal() if r["event"] == "leg_end"][0]
+        self.assertEqual(leg_end["data"]["reason"], "leg_max")
+        self.assertTrue(leg_end["data"]["handoff_ok"])
+        self.assertTrue(leg_end["data"]["handoff_auto"])
+        self.assertTrue(leg_end["data"]["checkpoint_ok"])
+        self.assertTrue(leg_end["data"]["checkpoint_fresh"])
+
+    def test_long_api_wait_starts_new_leg_instead_of_resuming_session(self):
+        proc = self.ws.start(
+            "api-fail-newleg",
+            VMR_API_WAIT_NEW_LEG_SECONDS="0.3",
+            VMR_API_BACKOFF_BASE="0.4",
+            VMR_API_MAX_BACKOFF="0.4",
+        )
+        self.finish(proc, timeout=15)
+        st = self.ws.state()
+        self.assertEqual(st["status"], "SUBMITTED")
+        self.assertEqual(st["leg"], 2)
+        calls = self.ws.calls()
+        self.assertEqual(len(calls), 2)
+        self.assertIsNone(calls[0]["resume"])
+        self.assertIsNone(calls[1]["resume"])  # not "sess-api-newleg"
+        leg_end = [r for r in self.ws.journal() if r["event"] == "leg_end"][0]
+        self.assertEqual(leg_end["data"]["reason"], "api_wait")
+        events = [r["event"] for r in self.ws.journal()]
+        self.assertIn("api_wait_new_leg", events)
 
     def test_pause_cancels_turn_and_resume_uses_same_session(self):
         proc = self.ws.start("pause")

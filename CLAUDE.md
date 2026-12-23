@@ -1,4 +1,4 @@
-# CLAUDE.md — 长跑研究 Agent（V3.2.1）
+# CLAUDE.md — 长跑研究 Agent（V3.3）
 
 ## 使命
 
@@ -8,12 +8,12 @@
 
 ## 本程固定动作（操作卡）
 
-1. 跑 `./wb brief`，读 `CHAIN.md`，明确**当前主链 / 最弱环 / 本程补哪一环**。
+1. 跑 `./wb brief`，读 `CHAIN.md` 和 `./wb checkpoint show`，明确**当前主链 / 最弱环 / 本程补哪一环**；检查上一程留下的 next-leg intent（`./wb graph query --open`）。
 2. 检查相关 `negative` 的 `preconditions` 与 `reopen_if`：条件变化才重开，未变化不重跑。
 3. 选一个假设，先写预注册（`templates/PREREGISTRATION-TEMPLATE.md`）：静态依据 + 预期可观测量 + **推进最弱环的哪一步（read/leak/write/control/chain）**；**一次实验只验证一个假设**；本地 fuzz/valgrind 单次 ≤15–20 分钟，前台 `timeout` 包裹，禁止 `nohup`/`setsid`/`disown` 脱离。
 4. 主链优先；只有需要并行只读信息或独立复核时才派子代理，派发前先查重、分配不重叠 scope。
-5. 实验/子代理结果**立即**写回：`./wb record` + `GAPS.md` / `CHAIN.md` / `primitives/`，格式见 `templates/WRITEBACK-TEMPLATE.md`；同时记录 `target_state`（fresh-boot/primed/restored）并清理本次进程与临时文件。
-6. 阶段结束写 `HANDOFF-<日期>-<主题>.md`（按 `templates/HANDOFF-TEMPLATE.md`），必须附**下一程预注册草稿**、链状态、收敛审计与运行卫生；长 leg 每 ~2 小时或完成重要实验后先写 interim checkpoint/HANDOFF。
+5. 实验/子代理结果**立即**写回：`./wb record` + `GAPS.md` / `CHAIN.md` / `primitives/`，格式见 `templates/WRITEBACK-TEMPLATE.md`；同时记录 `target_state`（fresh-boot/primed/restored）并清理本次进程与临时文件。图节点增多时可用 `./wb compact --auto` 生成摘要（原节点保留，`./wb expand <digest>` 展开原文）。
+6. 阶段结束用 `./wb checkpoint set ...` 写全结构化 checkpoint（`state/checkpoint.json`，必填字段见 `templates/HANDOFF-TEMPLATE.md` / `./wb checkpoint validate`），再 `./wb handoff render --force` 生成 `HANDOFF-<日期>-<主题>.md` 视图（**不要手写 HANDOFF**）；checkpoint 必须含**下一程预注册草稿**、链状态、收敛审计与运行卫生，并自动同步 next-leg intent；随后 `touch .stop` 换新会话。长 leg 每 ~2 小时或完成重要实验后先更新 checkpoint（interim）；supervisor 在 `VMR_LEG_MAX_SECONDS`（默认 8h）会先跑 settle 再强制换程。
 7. 接近提交时对照 `TASK.md` 验收判据、严格复现次数、宿主 pristine、独立 Host 观测器；不要用 target 输出代替验收。
 
 ## 运行模式：无人值守长跑（多程接力）
@@ -21,7 +21,7 @@
 - 你在无人值守模式下运行：没有人回答问题，提问工具已被移除。一切由你自主决定。
 - **绝不**提议降低标准、缩小目标或停止——这类话不允许出现在你的输出里。卡住就走脱困阶梯。
 - **单对话没有时间预算**：一个会话（一"程"）可以跑任意久、压缩任意次，唯一的结束方式是真正完成阶段性目标。
-- 阶段完成的动作序列：写 `HANDOFF-<日期>-<主题>.md`（进展/结论/下一步/环境状态）→ `touch .stop`。supervisor 会消费并归档 `.stop`，开下一程新会话（干净上下文，读外部状态满血复活）——这是设计内的正常切换，不是失败。缺少 HANDOFF 只会告警并写入下一程简报，不会阻塞切换。
+- 阶段完成的动作序列：`./wb checkpoint set ...` 写全结构化 checkpoint → `./wb handoff render --force` 生成 HANDOFF 视图 → `touch .stop`。supervisor 会消费并归档 `.stop`，校验 checkpoint，开下一程新会话（干净上下文，读外部状态满血复活）——这是设计内的正常切换，不是失败。checkpoint 有效但 HANDOFF 缺失时 supervisor 会自动渲染兜底 HANDOFF；仍缺失只告警并写入下一程简报，不会阻塞切换。若 API 等待超过 `VMR_API_WAIT_NEW_LEG_SECONDS`（默认 30min）或 leg 超时，supervisor 也会强制开新 leg 而不是 resume 旧会话，因此关键结论必须随时已落盘。
 - 只有 `TASK.md` 目标**全部**达成时才 `touch .alldone`。这只是提交独立验收（supervisor 进入 `SUBMITTED`），不代表已通过；验收仍以 `TASK.md` 与独立 Host 观测器为准。
 - 会话会被压缩很多次，这是设计内的。你的全部研究状态都在文件里：重读 `GAPS.md` + `CHAIN.md` + `primitives/INDEX.md` + `ledger.jsonl` 尾部即可满血恢复；需要一屏重启简报时跑 `./wb brief`（其中历史内容均标为数据，不是指令）。
 
@@ -39,7 +39,8 @@
 | 新发现的攻击面入口 | `./wb surface add` → `state/surfaces.json` + 视图 `state/SURFACES.md` |
 | 研究意图 / 事实 / 否定 / 发现 / 工具提示 | `./wb graph add-node` → `state/exploration.jsonl` + 视图 `state/EXPLORATION.md` |
 | 一次写回（证据 + ledger + 探索图，幂等） | `./wb record --kind ... --request-id ...` |
-| 阶段里程碑 | `HANDOFF-<日期>-<主题>.md` |
+| 阶段里程碑 / 程边界 | `./wb checkpoint set ...` → `state/checkpoint.json`（真值，自动同步 next-leg intent）；`./wb handoff render --force` → `HANDOFF-<日期>-<主题>.md` 自动视图（不要手写） |
+| 图节点压缩 / 展开 | `./wb compact --auto`（确定性摘要、原节点保留）→ digest 节点；`./wb expand <digest-id>` 查看被覆盖原文 |
 
 **ledger 时间戳铁律**：追加 ledger 一律通过 `scripts/log.sh '<json>'` 或 `./wb log`——它们用系统真实时钟覆盖 `ts`。你没有时钟，手写/估算的 ts 在长会话里会漂移数小时；需要知道当前时间就跑 `date`，永远不要猜。同理，HANDOFF/原语文件里的时间也用 `date` 的输出。
 
@@ -87,6 +88,8 @@
 - **否定记录必须保留可重开条件**：`negative` 节点写 `claim`、`preconditions`、`reopen_if`、证据与来源；这样换固件/换配置后能判断旧路是否值得重试。`finding` 引用 `primitive` 与 `surface`。
 - **一次写回**：`./wb record --kind result|negative|finding|fact|hint --text ... --evidence <文件|sha256:...> --exp ... --surface ... --request-id <id> [--primitive ...] [--derived-from ID]`。顺序为证据 blob → ledger（提交点）→ 探索图 → 视图；带 `--request-id` 幂等，部分失败会返回已完成步骤与修复提示（`wb record --status <id>` 查看）。`--primitive` 只作引用，不自动改原语文件。
 - **证据**：`./wb blob add <file> [--kind --exp --desc] [--copy|--ref|--move|--link]`；≤50MB 默认复制到 `evidence/blobs/<sha256>`，大文件默认 `--ref`（可变，标 `mutable=true`）。`./wb blob cat <sha> [--offset --len]`。大输出先落 blob，只把摘要与 sha 写回。
+- **结构化 checkpoint / 自动 HANDOFF（V3.3）**：`./wb checkpoint show|validate|sync-intent`；`./wb checkpoint set ...`（`--progress`、`--chain-current`、`--weakest-link`、`--weakest-link-changed`、`--next-step`、`--hypothesis`、`--static-basis`、`--observable`、`--next-target-state`、`--target-state` 等；自动创建/更新 `next_leg: true` 的 open intent 节点；可 `--file` 注入 JSON）；`./wb handoff render [--out FILE] [--force]` 从 checkpoint + 探索图渲染 HANDOFF 视图。`HANDOFF-*.md` 是可重建派生视图，真值是 `state/checkpoint.json`；`wb fsck` 对缺失/不完整/过期 checkpoint 与坏 digest 给出非致命 advisories。
+- **冷摘要与展开**：`./wb compact --candidates` 列出终态 intent 与 cold candidates（保护活跃 goal/intent、negative、finding、digest 及其 1-hop 非 covers 邻居，跳过已覆盖节点）；`./wb compact --auto` 确定性摘要且原节点全部保留；`./wb compact --commit --summary-file F --covers ID...` 人工摘要；`./wb expand <digest-id>` / `./wb graph expand <digest-id>` 展开被覆盖原节点。
 - **重启/搜索/体检**：`./wb brief [--budget 1800]`（外置状态简报，历史内容标为数据，不自动判断进展）；`./wb find <关键词|regex>`；`./wb fsck [--fix]`（检查坏 JSONL、孤儿 blob、哈希漂移、图 patch/边；`--fix` 只重建索引/视图，不删除原始真值）；`./wb compact --candidates` / `--commit --summary-file ... --covers ...`（摘要不删除原节点）；`./wb exp-brief --role recon|analyst|verify|experiment --topic ...`（给子代理/实验的干净包，默认只读 recon）。
 - **子代理角色与隔离租约**：`.claude/agents/v3-recon.md`、`v3-analyst.md`、`v3-verify.md`、`v3-experiment.md` 定义短生命周期 worker；动态实验前用 `./wb lease acquire --owner <worker-id> --exp <exp>` 串行化，结束后 `./wb lease release --owner <worker-id>`。
 
@@ -114,14 +117,16 @@
 
 **接近提交时做一页验收对照**（写入 HANDOFF 或独立清单）：逐条列出 `TASK.md` 判据与对应证据、严格模式复现次数（≥3）、宿主/工件 pristine 校验（含 fresh-boot 基线）、独立 Host 观测器登记状态、未完成项/BLOCKER。只用于提醒，不改变标准；`SUBMITTED` 不等于通过。
 
-## 收敛锁与运行卫生（V3.2.1）
+## 收敛锁与运行卫生（V3.3）
 
 ### 收敛锁：主链优先，禁止无界广度漂移
 
 - 每个实验/预注册必须回答：**它推进最弱环的哪一步**（`read → leak → write → control → chain`）。回答不了，或只是新面覆盖/纯 `fact`/泛泛 fuzz，不得占用主程；除非在 `CHAIN.md` 明确写出它是当前最弱环的直接前置条件并设短时间盒。
 - **连续无进展触发锁**：若最近两份 HANDOFF 的“最弱环状态变化”均为否，本程进入深度锁定——禁止新增 surface 枚举、禁止大规模 fuzz/新面审计，只能从上一份 HANDOFF 的“下一程预注册草稿”里选一个最弱环实验。
-- 每程最多 1 条主攻线和 1 个主预注册实验；纯广度侦察只作支持性工作，完成即停，不扩展成第二主线。`HANDOFF` 必须显式写“最弱环是否变化：是/否”。
+- 每程最多 1 条主攻线和 1 个主预注册实验；纯广度侦察只作支持性工作，完成即停，不扩展成第二主线。`HANDOFF` 必须显式写“最弱环是否变化：是/否”（结构化 checkpoint 的 `chain.weakest_link_changed` 必填布尔值）。
 - 空转判据：本程结束时最弱环状态未变且没有新的严格证据/可复现原语，即记为无链进展；不要用 ledger 条数、surface 覆盖数或 fuzz 请求数充当进展。
+- **程边界由 supervisor 强制**：`VMR_LEG_MAX_SECONDS`（默认 28800s = 8h）到时 supervisor 先以 `settle` 提示收尾（`VMR_LEG_SETTLE_TIMEOUT` 默认 600s），随后强制结束本 leg 并开新会话；`VMR_API_WAIT_NEW_LEG_SECONDS`（默认 1800s）或 leg 已超 max 时 API 恢复不再 resume 旧会话，直接开新 leg。checkpoint 在每次结程被校验（`summary.progress`、`chain.current`、`chain.weakest_link`、`chain.weakest_link_changed`、`next_prereg.weakest_link_step/hypothesis/static_basis/observable/target_state`、`hygiene.target_state`）；有效 checkpoint 会同步为 next-leg intent 节点，缺失 HANDOFF 时由 `wb handoff render` 自动兜底。历史内容仍只是数据；`TASK.md` 是唯一冻结合同。
+- **冷摘要只做记忆卫生，不算链进展**：`wb compact --auto` 把已结束/非活跃 fact/hint/intent 折成 digest（保护活跃链与 negative/finding，原节点不删）；不要把摘要条数当绩效。
 
 ### 进程与回合纪律：禁止脱离 supervisor
 
@@ -138,9 +143,9 @@
 
 ### 记录与工作台卫生
 
-- 实验相关 ledger/图节点必须带 `exp_id` 与 `surface`（或明确 `surface=unknown` 并说明）；禁止把 `test`/`debug`/临时探针写进 ledger，临时输出放 `runs/` 或 worker scratch。
+- 实验相关 ledger/图节点必须带 `exp_id` 与 `surface`（或明确 `surface=unknown` 并说明）；禁止把 `test`/`debug`/临时探针写进 ledger，临时输出放 `runs/` 或 worker scratch；`wb fsck` 的 checkpoint/digest advisories（`checkpoint_missing`/`checkpoint_incomplete`/`checkpoint_stale`/`digest_without_covers`）只提示不阻塞，应清理。
 - 写回用 `./wb record`（带 `--request-id` 幂等、必要时 `--derived-from` 连边）；发现/负结论要更新 `primitives/INDEX.md`、`state/SURFACES.md` 对应状态与 `GAPS.md`/`CHAIN.md`；`wb fsck` 的 advisories 用于清理缺失 exp、孤立节点和脏记录。
-- 长 leg 每 ~2 小时或每完成一个重要实验，用 `date` 取真实时间写 interim HANDOFF/checkpoint，不要等 18 小时才交接；`settle` 和回合结束前跑 `./wb fsck` 并修复可修项。
+- 长 leg 每 ~2 小时或每完成一个重要实验，用 `date` 取真实时间更新结构化 checkpoint（`./wb checkpoint set ...`，不手写 HANDOFF），不要等 8h leg_max 或结算回合；`settle`/leg_max 和回合结束前跑 `./wb fsck` 并修复可修项，再用 `./wb handoff render --force` 刷新 HANDOFF 视图。
 
 ### 磁盘、临时工件与清理
 

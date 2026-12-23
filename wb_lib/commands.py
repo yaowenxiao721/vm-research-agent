@@ -11,6 +11,7 @@ import uuid
 from pathlib import Path
 
 from . import blobs as blobs_mod
+from . import checkpoint as checkpoint_mod
 from . import graph as graph_mod
 from . import primitives as prim_mod
 from .common import (
@@ -41,7 +42,11 @@ Core:
   wb find <pattern> [--regex]            search ledger/evidence/primitives/graph/docs
   wb brief [--budget 1800] [--section]   compact restart briefing (data is labeled)
   wb fsck [--fix]                        validate local truth; --fix rebuilds derived views/index
-  wb compact --candidates | --commit --summary-file F --covers ID...
+  wb checkpoint show|set|validate|sync-intent
+                                           structured leg checkpoint (state/checkpoint.json)
+  wb handoff render [--force] [--out F]  auto-render HANDOFF-*.md from checkpoint + graph
+  wb compact --candidates | --auto | --commit --summary-file F --covers ID...
+  wb expand <digest-id>                  expand a digest to its covered originals
   wb exp-brief --role R --topic TOPIC    bounded subagent/experiment briefing
                                            (roles: recon, analyst, verify, experiment)
   wb lease acquire|release|status        serialize dynamic lab experiments
@@ -49,7 +54,7 @@ Core:
 
 The two graphs (ARTEX-inspired):
   wb surface add|list|show|annotate|render|stats
-  wb graph add-node|add-edge|update|show|query|render|lineage|coverage|delete
+  wb graph add-node|add-edge|update|show|query|render|lineage|coverage|delete|expand
 
 Other:
   wb primitive list|show|set|index
@@ -600,6 +605,12 @@ def cmd_graph(root: Path, args):
                 print(f"{row['id']} {row['name']}: {row['status']} nodes={row['node_count']}")
             print("unlinked nodes: " + str(stats.get("unlinked_node_count", 0)))
             print(stats.get("note", ""))
+        return 0
+    if sub == "expand":
+        opts, pos = parse_opts(rest, bool_flags=("--json",))
+        if not pos:
+            raise ValueError("graph expand requires a digest node id")
+        _print_expand(_expand_digest(root, pos[0]), as_json=bool(opts.get("--json")))
         return 0
     raise ValueError(f"unknown graph subcommand: {sub}")
 
@@ -1182,21 +1193,50 @@ def _build_brief_sections(root: Path, no_hints=False, topic=None, surface_filter
         constraints.append("- TASK.md not found")
     sections.append(("constraints", "固定约束与运行状态", "\n".join(constraints)))
 
-    # HANDOFF pointer
+    # Structured checkpoint + HANDOFF pointer (checkpoint is the machine source;
+    # HANDOFF-*.md is a rendered view).
+    cp, cp_err = checkpoint_mod.load_checkpoint(root)
+    body = []
+    if cp_err:
+        body.append("- structured checkpoint (`state/checkpoint.json`): ERROR " + cp_err)
+    elif cp is not None:
+        problems = checkpoint_mod.validate_checkpoint(cp)
+        chain = cp.get("chain") or {}
+        np = cp.get("next_prereg") or {}
+        body.append(
+            "- structured checkpoint (`state/checkpoint.json`): "
+            f"updated_at={cp.get('updated_at') or '-'} leg={cp.get('leg') or '-'} "
+            f"problems={len(problems)}"
+        )
+        body.append(
+            "  " + mark_untrusted(
+                f"chain={chain.get('current') or '-'} | weakest={chain.get('weakest_link') or '-'} | "
+                f"step={chain.get('weakest_link_step') or '-'} | "
+                f"weakest_changed={chain.get('weakest_link_changed')}"
+            )
+        )
+        body.append(
+            "  " + mark_untrusted(
+                f"next: step={np.get('weakest_link_step') or '-'} | "
+                f"hypothesis={np.get('hypothesis') or '-'} | intent={np.get('intent_id') or '-'}"
+            )
+        )
+        if problems:
+            body.append("  - checkpoint missing/invalid: " + "; ".join(problems[:4]))
+    else:
+        body.append("- structured checkpoint: (none; run `./wb checkpoint set ...`)")
     handoffs = sorted(root.glob("HANDOFF-*.md"), key=lambda p: p.stat().st_mtime, reverse=True)
     if handoffs:
         latest = handoffs[0]
         stat = latest.stat()
         handoff_lines = _first_lines(_read_text(latest, 1500) or "", n=7)
-        body = [
-            f"- latest: `{latest.name}` (mtime={now_iso(stat.st_mtime)}, size={stat.st_size}B)",
-            f"- all handoffs: {', '.join(p.name for p in handoffs[:6])}",
-        ]
+        body.append(f"- latest HANDOFF (view): `{latest.name}` (mtime={now_iso(stat.st_mtime)}, size={stat.st_size}B)")
+        body.append(f"- all handoffs: {', '.join(p.name for p in handoffs[:6])}")
         if handoff_lines:
             body.append("- excerpt:")
             body.extend("  " + line for line in handoff_lines)
     else:
-        body = ["- no HANDOFF-*.md yet"]
+        body.append("- no HANDOFF-*.md yet (render with `./wb handoff render`)")
     sections.append(("handoff", "最近交接", "\n".join(body)))
 
     # GAPS / CHAIN
@@ -1240,6 +1280,16 @@ def _build_brief_sections(root: Path, no_hints=False, topic=None, surface_filter
         open_nodes = [n for n in open_nodes if surface_filter in graph_mod.node_surface_ids(n)]
     if exp_filter:
         open_nodes = [n for n in open_nodes if n.get("exp_id") == exp_filter]
+    open_nodes = sorted(open_nodes, key=lambda n: (0 if n.get("next_leg") else 1))
+    next_nodes = [n for n in open_nodes if n.get("next_leg")]
+    if next_nodes:
+        for node in next_nodes[:2]:
+            body.append(
+                "  " + mark_untrusted(
+                    f"next-leg intent: {node.get('id')} [{node.get('status') or 'open'}] "
+                    + graph_mod.node_summary(node, 180)
+                )
+            )
     body.append(f"- open intents/goals: {len(open_nodes)}")
     for node in open_nodes[:6]:
         body.append(
@@ -1280,6 +1330,19 @@ def _build_brief_sections(root: Path, no_hints=False, topic=None, surface_filter
                 "  " + mark_untrusted(
                     f"{node.get('id')} [{node.get('surface') or '-'}] {graph_mod.node_summary(node, 130)} "
                     f"primitive={node.get('primitive') or '-'}"
+                )
+            )
+    digests = [
+        n for n in graph.nodes.values()
+        if not n.get("_deleted") and n.get("kind") == "digest"
+    ]
+    if digests:
+        body.append(f"- cold digests: {len(digests)} (originals preserved; use `wb expand <id>`)")
+        for node in digests[-3:]:
+            covers = _digest_covers(graph, node)
+            body.append(
+                "  " + mark_untrusted(
+                    f"{node.get('id')} covers={len(covers)}: " + graph_mod.node_summary(node, 160)
                 )
             )
     if topic:
@@ -1768,44 +1831,573 @@ def cmd_status(root: Path, args):
     return 0
 
 
+
+# ---------------------------------------------------------------------------
+# structured checkpoint / auto HANDOFF / digest expand
+# ---------------------------------------------------------------------------
+
+
+def _set_nested(obj: dict, path, value):
+    cur = obj
+    for key in path[:-1]:
+        if not isinstance(cur.get(key), dict):
+            cur[key] = {}
+        cur = cur[key]
+    cur[path[-1]] = value
+
+
+def _parse_optional_int(raw, flag):
+    if raw is None:
+        return None
+    if isinstance(raw, bool):
+        raise ValueError(f"{flag} expects an integer")
+    try:
+        return int(str(raw).strip())
+    except Exception:
+        raise ValueError(f"{flag} expects an integer, got: {raw}")
+
+
+def _read_json_file_arg(raw: str):
+    if raw == "-":
+        text = sys.stdin.read()
+    else:
+        path = Path(raw)
+        if not path.is_file():
+            raise FileNotFoundError(f"file not found: {raw}")
+        text = path.read_text(encoding="utf-8", errors="replace")
+    try:
+        data = json.loads(text)
+    except Exception as exc:
+        raise ValueError(f"invalid JSON in {raw}: {exc}")
+    if not isinstance(data, dict):
+        raise ValueError("checkpoint update file must contain a JSON object")
+    return data
+
+
+def _checkpoint_output(cp, problems, path):
+    return {
+        "exists": cp is not None,
+        "path": str(path),
+        "problems": problems,
+        "valid": cp is not None and not problems,
+        "checkpoint": cp,
+    }
+
+
+def cmd_checkpoint(root: Path, args):
+    root = Path(root)
+    if not args or args[0] in ("-h", "--help"):
+        print(
+            "usage: wb checkpoint show [--json] | validate [--json] | "
+            "set [--file F|-] [flags...] | sync-intent [--json]"
+        )
+        return 0
+    sub = args[0]
+    rest = args[1:]
+    path = checkpoint_mod.checkpoint_path(root)
+    if sub == "show":
+        opts, _ = parse_opts(rest, bool_flags=("--json",))
+        cp, err = checkpoint_mod.load_checkpoint(root)
+        problems = checkpoint_mod.validate_checkpoint(cp) if cp else ([err] if err else [])
+        if opts.get("--json"):
+            payload = _checkpoint_output(cp, problems, path)
+            payload["error"] = err
+            print_json(payload)
+        else:
+            if err:
+                print(f"checkpoint error: {err}")
+            elif cp is None:
+                print("(no structured checkpoint; run wb checkpoint set ...)")
+            else:
+                print(f"checkpoint: {path}")
+                print(f"updated_at: {cp.get('updated_at')}")
+                print(f"leg: {cp.get('leg')} topic: {cp.get('topic') or '-'}")
+                print(f"goal: {cp.get('goal') or '-'}")
+                chain = cp.get("chain") or {}
+                print(
+                    f"chain: {chain.get('current') or '-'} | weakest: {chain.get('weakest_link') or '-'} | "
+                    f"changed: {chain.get('weakest_link_changed')}"
+                )
+                np = cp.get("next_prereg") or {}
+                print(f"next: {np.get('weakest_link_step') or '-'} | {np.get('hypothesis') or '-'}")
+                if problems:
+                    print("problems:")
+                    for item in problems:
+                        print("  - " + item)
+        return 0
+    if sub == "validate":
+        opts, _ = parse_opts(rest, bool_flags=("--json",))
+        cp, err = checkpoint_mod.load_checkpoint(root)
+        problems = checkpoint_mod.validate_checkpoint(cp) if cp else [err or "checkpoint missing"]
+        ok = cp is not None and not err and not problems
+        if opts.get("--json"):
+            payload = _checkpoint_output(cp, problems, path)
+            payload["error"] = err
+            payload["ok"] = ok
+            print_json(payload)
+        else:
+            if ok:
+                print("checkpoint: valid")
+            else:
+                if err:
+                    print(f"checkpoint error: {err}")
+                elif cp is None:
+                    print("checkpoint: missing (run wb checkpoint set ...)")
+                for item in problems:
+                    print("  - " + item)
+        return 0 if ok else 1
+    if sub == "sync-intent":
+        opts, _ = parse_opts(rest, bool_flags=("--json",))
+        cp, err = checkpoint_mod.load_checkpoint(root)
+        if err:
+            raise ValueError(err)
+        if not cp:
+            raise ValueError("no checkpoint; run wb checkpoint set ... first")
+        nid, action = checkpoint_mod.sync_next_intent(root, cp)
+        checkpoint_mod.save_checkpoint(root, cp)
+        if action in ("created", "updated"):
+            try:
+                graph_mod.render_all(root)
+            except Exception as exc:
+                warn(f"view render failed: {exc}")
+        payload = {"ok": True, "intent_id": nid, "action": action}
+        if opts.get("--json"):
+            print_json(payload)
+        else:
+            print(f"next-leg intent: {nid or '-'} ({action})")
+        return 0
+    if sub != "set":
+        raise ValueError(f"unknown checkpoint subcommand: {sub}")
+
+    opts, _pos = parse_opts(
+        rest,
+        value_flags=(
+            "--file", "--leg", "--topic", "--goal", "--progress", "--conclusion",
+            "--chain-current", "--weakest-link", "--weakest-link-step", "--weakest-link-changed",
+            "--attempt", "--chain-change", "--breadth-audit",
+            "--metric-prereg", "--metric-experiments", "--metric-static-coverage",
+            "--metric-negatives", "--metric-hygiene",
+            "--next-gap", "--next-step", "--hypothesis", "--static-basis", "--observable",
+            "--criteria", "--target-state", "--next-target-state", "--fidelity", "--timebox",
+            "--boundary", "--alternatives", "--reopen-notes", "--negatives-json",
+            "--acceptance-criteria", "--strict-reproductions", "--fresh-boot-baseline",
+            "--acceptance-target-state", "--host-observer", "--open-items",
+            "--cleanup", "--disk-free", "--fsck-advisories", "--manual-notes",
+        ),
+        multi_flags=("--decision", "--evidence", "--risk", "--derived-from", "--residual-pid"),
+        bool_flags=("--json", "--replace", "--no-sync-intent"),
+    )
+    existing, err = checkpoint_mod.load_checkpoint(root)
+    if err:
+        raise ValueError(err)
+    if opts.get("--replace") or existing is None:
+        cp = checkpoint_mod.default_checkpoint()
+    else:
+        cp = existing
+    if opts.get("--file"):
+        checkpoint_mod.deep_merge(cp, _read_json_file_arg(opts["--file"]))
+
+    simple = {
+        "--topic": ("topic",),
+        "--goal": ("goal",),
+        "--progress": ("summary", "progress"),
+        "--conclusion": ("summary", "conclusions"),
+        "--chain-current": ("chain", "current"),
+        "--weakest-link": ("chain", "weakest_link"),
+        "--weakest-link-step": ("chain", "weakest_link_step"),
+        "--attempt": ("chain", "attempt"),
+        "--chain-change": ("chain", "change"),
+        "--breadth-audit": ("chain", "breadth_audit"),
+        "--metric-static-coverage": ("metrics", "static_basis_coverage"),
+        "--metric-hygiene": ("metrics", "hygiene"),
+        "--next-gap": ("next_prereg", "gap"),
+        "--next-step": ("next_prereg", "weakest_link_step"),
+        "--hypothesis": ("next_prereg", "hypothesis"),
+        "--static-basis": ("next_prereg", "static_basis"),
+        "--observable": ("next_prereg", "observable"),
+        "--criteria": ("next_prereg", "criteria"),
+        "--target-state": ("hygiene", "target_state"),
+        "--next-target-state": ("next_prereg", "target_state"),
+        "--fidelity": ("next_prereg", "fidelity"),
+        "--timebox": ("next_prereg", "timebox"),
+        "--boundary": ("next_prereg", "boundary"),
+        "--alternatives": ("next_prereg", "alternatives"),
+        "--reopen-notes": ("next_prereg", "reopen_notes"),
+        "--acceptance-criteria": ("acceptance", "criteria"),
+        "--fresh-boot-baseline": ("acceptance", "fresh_boot_baseline"),
+        "--acceptance-target-state": ("acceptance", "target_state"),
+        "--host-observer": ("acceptance", "host_observer"),
+        "--open-items": ("acceptance", "open_items"),
+        "--cleanup": ("hygiene", "cleanup"),
+        "--disk-free": ("hygiene", "disk_free"),
+        "--manual-notes": ("manual_notes",),
+    }
+    for flag, path_parts in simple.items():
+        if flag in opts:
+            _set_nested(cp, path_parts, opts[flag])
+    int_fields = {
+        "--leg": ("leg", None),
+        "--metric-prereg": ("metrics", "preregistrations"),
+        "--metric-experiments": ("metrics", "experiments"),
+        "--metric-negatives": ("metrics", "negatives"),
+        "--strict-reproductions": ("acceptance", "strict_reproductions"),
+        "--fsck-advisories": ("hygiene", "fsck_advisories"),
+    }
+    for flag, (key, subkey) in int_fields.items():
+        if flag in opts:
+            value = _parse_optional_int(opts[flag], flag)
+            if subkey is None:
+                cp[key] = value
+            else:
+                cp.setdefault(key, {})[subkey] = value
+    if "--weakest-link-changed" in opts:
+        cp.setdefault("chain", {})["weakest_link_changed"] = checkpoint_mod.parse_bool_flag(
+            opts["--weakest-link-changed"]
+        )
+    if opts.get("--decision"):
+        cp.setdefault("summary", {})["decisions"] = list(opts["--decision"])
+    if opts.get("--evidence"):
+        cp.setdefault("summary", {})["key_evidence"] = list(opts["--evidence"])
+    if opts.get("--risk"):
+        cp.setdefault("summary", {})["risks"] = list(opts["--risk"])
+    if opts.get("--derived-from"):
+        cp.setdefault("next_prereg", {})["derived_from"] = list(opts["--derived-from"])
+    if opts.get("--residual-pid"):
+        cp.setdefault("hygiene", {})["residual_pids"] = list(opts["--residual-pid"])
+    if opts.get("--negatives-json"):
+        raw = opts["--negatives-json"]
+        try:
+            try:
+                candidate = Path(raw)
+                is_file = candidate.is_file()
+            except OSError:
+                candidate = None
+                is_file = False
+            parsed = (
+                json.loads(candidate.read_text(encoding="utf-8"))
+                if is_file and candidate is not None
+                else json.loads(raw)
+            )
+        except Exception as exc:
+            raise ValueError(f"--negatives-json expects a JSON list or file path: {exc}")
+        if not isinstance(parsed, list):
+            raise ValueError("--negatives-json must be a JSON list")
+        cp["negatives"] = parsed
+    if "--leg" not in opts:
+        inferred = supervisor_status(root).get("leg")
+        if inferred is not None:
+            cp["leg"] = inferred
+    intent_id, intent_action = "", "skipped"
+    if not opts.get("--no-sync-intent"):
+        intent_id, intent_action = checkpoint_mod.sync_next_intent(root, cp)
+    saved = checkpoint_mod.save_checkpoint(root, cp)
+    if intent_action in ("created", "updated"):
+        try:
+            graph_mod.render_all(root)
+        except Exception as exc:
+            warn(f"view render failed: {exc}")
+    problems = checkpoint_mod.validate_checkpoint(cp)
+    payload = {
+        "ok": True,
+        "path": str(saved),
+        "checkpoint": cp,
+        "problems": problems,
+        "intent_id": intent_id,
+        "intent_action": intent_action,
+    }
+    if opts.get("--json"):
+        print_json(payload)
+    else:
+        print(f"checkpoint saved: {saved}")
+        if intent_id:
+            print(f"next-leg intent: {intent_id} ({intent_action})")
+        if problems:
+            print("checkpoint warnings:")
+            for item in problems:
+                print("  - " + item)
+    return 0
+
+
+def cmd_handoff(root: Path, args):
+    root = Path(root)
+    if not args or args[0] in ("-h", "--help"):
+        print("usage: wb handoff render [--out FILE] [--force] [--topic T] [--json]")
+        return 0
+    if args[0] != "render":
+        raise ValueError(f"unknown handoff subcommand: {args[0]}")
+    opts, _ = parse_opts(
+        args[1:],
+        value_flags=("--out", "--topic"),
+        bool_flags=("--force", "--json"),
+    )
+    cp, err = checkpoint_mod.load_checkpoint(root)
+    if err:
+        raise ValueError(err)
+    if not cp:
+        raise ValueError("no structured checkpoint; run wb checkpoint set ... first")
+    if opts.get("--topic"):
+        cp["topic"] = opts["--topic"]
+    if opts.get("--out"):
+        out = Path(opts["--out"])
+        if not out.is_absolute():
+            out = root / out
+    else:
+        out = root / checkpoint_mod.default_handoff_name(cp, topic=opts.get("--topic"))
+    if out.exists() and not opts.get("--force"):
+        raise FileExistsError(f"output exists: {out} (use --force or a new --out)")
+    graph = graph_mod.replay_graph(root)
+    written = checkpoint_mod.write_handoff(root, cp, out, graph=graph)
+    problems = checkpoint_mod.validate_checkpoint(cp)
+    payload = {
+        "ok": True,
+        "path": str(written),
+        "filename": written.name,
+        "bytes": written.stat().st_size,
+        "problems": problems,
+    }
+    if opts.get("--json"):
+        print_json(payload)
+    else:
+        print(f"handoff rendered: {written} ({payload['bytes']} bytes)")
+        if problems:
+            print("checkpoint warnings:")
+            for item in problems:
+                print("  - " + item)
+    return 0
+
+
+def _digest_covers(graph, node):
+    covers = []
+    raw = node.get("covers")
+    if isinstance(raw, list):
+        covers.extend(str(x) for x in raw)
+    for edge in graph.edges.values():
+        if edge.get("_deleted") or edge.get("edge") != "covers":
+            continue
+        if edge.get("from") == node.get("id"):
+            covers.append(str(edge.get("to")))
+    seen = set()
+    ordered = []
+    for cid in covers:
+        if cid and cid not in seen:
+            seen.add(cid)
+            ordered.append(cid)
+    return ordered
+
+
+def _expand_digest(root: Path, digest_id: str):
+    graph = graph_mod.replay_graph(root)
+    if digest_id not in graph.nodes:
+        raise KeyError(f"node not found: {digest_id}")
+    node = graph.nodes[digest_id]
+    if node.get("_deleted"):
+        raise KeyError(f"node is deleted: {digest_id}")
+    if node.get("kind") != "digest":
+        raise ValueError(f"not a digest node: {digest_id}")
+    covers = _digest_covers(graph, node)
+    return {
+        "digest_id": digest_id,
+        "digest": node,
+        "covers": covers,
+        "nodes": [graph.nodes[cid] for cid in covers if cid in graph.nodes],
+    }
+
+
+def _print_expand(data, as_json=False):
+    if as_json:
+        print_json(data)
+        return
+    node = data["digest"]
+    print(f"{node.get('id')} [digest] {graph_mod.node_summary(node, 200)}")
+    print(f"covers ({len(data['covers'])}): {', '.join(data['covers']) or '-'}")
+    for original in data["nodes"]:
+        _print_node(original, full=True)
+
+
+def cmd_expand(root: Path, args):
+    opts, pos = parse_opts(args, bool_flags=("--json",))
+    if not pos:
+        raise ValueError("expand requires a digest node id")
+    _print_expand(_expand_digest(root, pos[0]), as_json=bool(opts.get("--json")))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # compact
 # ---------------------------------------------------------------------------
 
 
+def _terminal_intent_candidates(graph):
+    candidates = []
+    terminal = {"done", "blocked", "exhausted", "dead", "abandoned"}
+    for node in graph.nodes.values():
+        if node.get("_deleted"):
+            continue
+        if node.get("kind") not in ("intent", "goal"):
+            continue
+        if node.get("status") not in terminal:
+            continue
+        candidates.append(
+            {
+                "id": node.get("id"),
+                "kind": node.get("kind"),
+                "status": node.get("status"),
+                "surface": node.get("surface"),
+                "exp_id": node.get("exp_id"),
+                "text": graph_mod.node_summary(node, 200),
+                "evidence": node.get("evidence") or [],
+            }
+        )
+    return candidates
+
+
+def _cold_candidates(graph):
+    """Cold-digest style candidates: old/terminal nodes not on the active chain.
+
+    Protected (never folded): active/blocked goals/intents, negative, finding,
+    digest, and any node directly connected to them by a non-covers edge.
+    Nodes already covered by an active digest are skipped. Originals are never
+    deleted; compact only adds a digest node + covers edges.
+    """
+    nodes = {nid: n for nid, n in graph.nodes.items() if not n.get("_deleted")}
+    seeds = set()
+    for nid, node in nodes.items():
+        kind = node.get("kind")
+        status = node.get("status")
+        if kind in ("goal", "intent") and (
+            status in graph_mod.OPEN_QUERY_STATUSES or (kind == "intent" and not status)
+        ):
+            seeds.add(nid)
+        elif kind in ("negative", "finding", "digest"):
+            seeds.add(nid)
+    protected = set(seeds)
+    for edge in graph.edges.values():
+        if edge.get("_deleted") or edge.get("edge") == "covers":
+            continue
+        src, dst = edge.get("from"), edge.get("to")
+        if src in seeds and dst in nodes:
+            protected.add(dst)
+        if dst in seeds and src in nodes:
+            protected.add(src)
+    covered = set()
+    for node in nodes.values():
+        if node.get("kind") == "digest":
+            covered.update(_digest_covers(graph, node))
+    out = []
+    for nid, node in nodes.items():
+        if nid in protected or nid in covered:
+            continue
+        kind = node.get("kind")
+        status = node.get("status")
+        if kind in ("fact", "hint"):
+            pass
+        elif kind == "intent" and status in {"done", "exhausted", "dead", "abandoned"}:
+            pass
+        else:
+            continue
+        out.append(
+            {
+                "id": nid,
+                "kind": kind,
+                "status": status,
+                "surface": node.get("surface"),
+                "exp_id": node.get("exp_id"),
+                "text": graph_mod.node_summary(node, 200),
+                "evidence": node.get("evidence") or [],
+                "cold": True,
+            }
+        )
+    return out
+
+
+def _auto_digest_summary(graph, covers):
+    lines = [
+        "自动摘要（确定性生成，未经人工/LLM 提炼；原始节点全部保留，"
+        "可用 `wb expand <digest-id>` 查看原文）："
+    ]
+    for cid in covers:
+        node = graph.nodes[cid]
+        status = f"/{node.get('status')}" if node.get("status") else ""
+        lines.append(
+            f"- {cid} [{node.get('kind')}{status}] {graph_mod.node_summary(node, 240)}"
+        )
+    return "\n".join(lines)
+
+
+def _commit_digest(root: Path, graph, covers, summary_text, exp_range=None, auto=False, dry_run=False):
+    missing = [cid for cid in covers if cid not in graph.nodes]
+    if missing:
+        raise KeyError("covers node not found: " + ", ".join(missing))
+    pointers = []
+    exp_ids = []
+    for cid in covers:
+        node = graph.nodes[cid]
+        evidence = node.get("evidence")
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        if isinstance(evidence, list):
+            for item in evidence:
+                if item and item not in pointers:
+                    pointers.append(item)
+        if node.get("exp_id"):
+            exp_ids.append(str(node["exp_id"]))
+        for item in node.get("exp_ids") or []:
+            exp_ids.append(str(item))
+    if not exp_range and exp_ids:
+        exp_range = [min(exp_ids), max(exp_ids)]
+    fields = {
+        "text": summary_text,
+        "covers": list(covers),
+        "pointers": pointers,
+    }
+    if exp_range:
+        fields["exp_range"] = exp_range
+    if auto:
+        fields["auto_generated"] = True
+    if dry_run:
+        return {"ok": True, "dry_run": True, "would_create": fields}
+    node = graph_mod.add_node(root, "digest", fields=fields)
+    edge_ids = []
+    for cid in covers:
+        try:
+            edge = graph_mod.add_edge(root, "covers", node["id"], cid)
+            edge_ids.append(edge.get("id"))
+        except Exception as exc:
+            warn(f"covers edge skipped ({cid}): {exc}")
+    try:
+        graph_mod.render_all(root)
+    except Exception as exc:
+        warn(f"view render failed: {exc}")
+    return {
+        "ok": True,
+        "digest_id": node.get("id"),
+        "covers": list(covers),
+        "edges": edge_ids,
+        "originals_preserved": True,
+        "auto_generated": bool(auto),
+    }
+
+
 def cmd_compact(root: Path, args):
     opts, pos = parse_opts(
         args,
-        value_flags=("--summary-file", "--exp-range"),
+        value_flags=("--summary-file", "--exp-range", "--expand"),
         multi_flags=("--covers",),
-        bool_flags=("--candidates", "--commit", "--dry-run", "--json"),
+        bool_flags=("--candidates", "--commit", "--auto", "--dry-run", "--json"),
     )
     root = Path(root)
     graph = graph_mod.replay_graph(root)
+    if opts.get("--expand"):
+        _print_expand(_expand_digest(root, opts["--expand"]), as_json=bool(opts.get("--json")))
+        return 0
     if opts.get("--candidates"):
-        candidates = []
-        terminal = {"done", "blocked", "exhausted", "dead", "abandoned"}
-        for node in graph.nodes.values():
-            if node.get("_deleted"):
-                continue
-            if node.get("kind") not in ("intent", "goal"):
-                continue
-            if node.get("status") not in terminal:
-                continue
-            candidates.append(
-                {
-                    "id": node.get("id"),
-                    "kind": node.get("kind"),
-                    "status": node.get("status"),
-                    "surface": node.get("surface"),
-                    "exp_id": node.get("exp_id"),
-                    "text": graph_mod.node_summary(node, 200),
-                    "evidence": node.get("evidence") or [],
-                }
-            )
+        candidates = _terminal_intent_candidates(graph)
+        cold_candidates = _cold_candidates(graph)
         payload = {
             "candidates": candidates,
-            "note": "candidates only; no data deleted; recommend explicit human/agent summary via --commit",
+            "cold_candidates": cold_candidates,
+            "note": "candidates only; no data deleted; compact --auto creates a deterministic digest, "
+                    "or use --commit --summary-file for an authored summary",
         }
         if opts.get("--json"):
             print_json(payload)
@@ -1817,80 +2409,58 @@ def cmd_compact(root: Path, args):
                 )
             if not candidates:
                 print("(no terminal intent/goal candidates)")
+            if cold_candidates:
+                print("cold candidates (facts/hints/terminal intents not on active chain):")
+                for item in cold_candidates:
+                    print(
+                        f"{item['id']} [{item['kind']}/{item.get('status') or '-'}] "
+                        f"surface={item['surface'] or '-'} exp={item['exp_id'] or '-'} {item['text']}"
+                    )
         return 0
-    if opts.get("--commit"):
-        summary_file = opts.get("--summary-file")
-        if not summary_file:
-            raise ValueError("compact --commit requires --summary-file")
-        summary_path = Path(summary_file)
-        if not summary_path.is_file():
-            raise FileNotFoundError(f"summary file not found: {summary_file}")
-        summary_text = summary_path.read_text(encoding="utf-8", errors="replace").strip()
-        if not summary_text:
-            raise ValueError("summary file is empty")
+    if opts.get("--commit") or opts.get("--auto"):
         covers = list(opts.get("--covers") or [])
+        if not covers and opts.get("--auto"):
+            cold = _cold_candidates(graph)
+            if not cold:
+                cold = _terminal_intent_candidates(graph)
+            covers = [item["id"] for item in cold]
         if not covers:
-            raise ValueError("compact --commit requires at least one --covers ID")
-        missing = [cid for cid in covers if cid not in graph.nodes]
-        if missing:
-            raise KeyError("covers node not found: " + ", ".join(missing))
-        pointers = []
-        exp_ids = []
-        for cid in covers:
-            node = graph.nodes[cid]
-            evidence = node.get("evidence")
-            if isinstance(evidence, str):
-                evidence = [evidence]
-            if isinstance(evidence, list):
-                for item in evidence:
-                    if item and item not in pointers:
-                        pointers.append(item)
-            if node.get("exp_id"):
-                exp_ids.append(str(node["exp_id"]))
-            for item in node.get("exp_ids") or []:
-                exp_ids.append(str(item))
-        exp_range = opts.get("--exp-range")
-        if not exp_range and exp_ids:
-            exp_range = [min(exp_ids), max(exp_ids)]
-        fields = {
-            "text": summary_text,
-            "covers": covers,
-            "pointers": pointers,
-        }
-        if exp_range:
-            fields["exp_range"] = exp_range
-        if opts.get("--dry-run"):
-            payload = {"ok": True, "dry_run": True, "would_create": fields}
-            if opts.get("--json"):
-                print_json(payload)
-            else:
-                print("dry-run: digest node would be created; no files changed")
-            return 0
-        node = graph_mod.add_node(root, "digest", fields=fields)
-        edge_ids = []
-        for cid in covers:
-            try:
-                edge = graph_mod.add_edge(root, "covers", node["id"], cid)
-                edge_ids.append(edge.get("id"))
-            except Exception as exc:
-                warn(f"covers edge skipped ({cid}): {exc}")
-        try:
-            graph_mod.render_all(root)
-        except Exception as exc:
-            warn(f"view render failed: {exc}")
-        payload = {
-            "ok": True,
-            "digest_id": node.get("id"),
-            "covers": covers,
-            "edges": edge_ids,
-            "originals_preserved": True,
-        }
+            raise ValueError("compact --commit requires at least one --covers ID (or use --auto)")
+        summary_file = opts.get("--summary-file")
+        if summary_file:
+            summary_path = Path(summary_file)
+            if not summary_path.is_file():
+                raise FileNotFoundError(f"summary file not found: {summary_file}")
+            summary_text = summary_path.read_text(encoding="utf-8", errors="replace").strip()
+            if not summary_text:
+                if not opts.get("--auto"):
+                    raise ValueError("summary file is empty")
+                summary_text = _auto_digest_summary(graph, covers)
+        elif opts.get("--auto"):
+            summary_text = _auto_digest_summary(graph, covers)
+        else:
+            raise ValueError("compact --commit requires --summary-file")
+        payload = _commit_digest(
+            root,
+            graph,
+            covers,
+            summary_text,
+            exp_range=opts.get("--exp-range"),
+            auto=bool(opts.get("--auto")),
+            dry_run=bool(opts.get("--dry-run")),
+        )
         if opts.get("--json"):
             print_json(payload)
         else:
-            print(f"created digest {node.get('id')} covering {', '.join(covers)}; originals untouched")
+            if payload.get("dry_run"):
+                print("dry-run: digest node would be created; no files changed")
+            else:
+                print(
+                    f"created digest {payload.get('digest_id')} covering {', '.join(payload['covers'])}; "
+                    "originals untouched"
+                )
         return 0
-    raise ValueError("compact requires --candidates or --commit")
+    raise ValueError("compact requires --candidates, --auto, --commit or --expand")
 
 
 # ---------------------------------------------------------------------------
@@ -2039,6 +2609,61 @@ def cmd_fsck(root: Path, args):
             + (" ..." if len(isolated) > 20 else ""),
         )
 
+    # Structured checkpoint / digest advisories (non-fatal).
+    cp, cp_err = checkpoint_mod.load_checkpoint(root)
+    cp_path = checkpoint_mod.checkpoint_path(root)
+    if cp_err:
+        add_advisory("checkpoint_invalid", "state/checkpoint.json", None, cp_err)
+    elif cp is None:
+        if _items or active_nodes:
+            add_advisory(
+                "checkpoint_missing",
+                "state/checkpoint.json",
+                None,
+                "no structured leg checkpoint; run `wb checkpoint set ...` (HANDOFF is now a rendered view)",
+            )
+    else:
+        cp_problems = checkpoint_mod.validate_checkpoint(cp)
+        if cp_problems:
+            add_advisory(
+                "checkpoint_incomplete",
+                "state/checkpoint.json",
+                None,
+                f"{len(cp_problems)} missing/invalid field(s): " + "; ".join(cp_problems[:6]),
+            )
+        try:
+            ledger_path = root / "ledger.jsonl"
+            if ledger_path.exists() and cp_path.exists():
+                if ledger_path.stat().st_mtime > cp_path.stat().st_mtime + 60:
+                    add_advisory(
+                        "checkpoint_stale",
+                        "state/checkpoint.json",
+                        None,
+                        "checkpoint is older than ledger by >60s; update summary/chain/next_prereg before leg end",
+                    )
+        except OSError:
+            pass
+    for nid, node in active_nodes.items():
+        if node.get("kind") != "digest":
+            continue
+        covers = _digest_covers(graph, node)
+        if not covers:
+            add_advisory(
+                "digest_without_covers",
+                "state/exploration.jsonl",
+                None,
+                f"digest {nid} has no covers targets",
+            )
+            continue
+        missing_covers = [cid for cid in covers if cid not in active_nodes]
+        if missing_covers:
+            add_advisory(
+                "digest_bad_covers",
+                "state/exploration.jsonl",
+                None,
+                f"digest {nid} covers missing/deleted nodes: " + ", ".join(missing_covers[:10]),
+            )
+
     if fix:
         if orphan_shas or index_errors or any(i["type"] in ("evidence_orphan", "evidence_index_json", "evidence_index") for i in issues):
             rebuilt = []
@@ -2143,6 +2768,9 @@ COMMANDS = {
     "brief": cmd_brief,
     "exp-brief": cmd_exp_brief,
     "lease": cmd_lease,
+    "checkpoint": cmd_checkpoint,
+    "handoff": cmd_handoff,
+    "expand": cmd_expand,
     "compact": cmd_compact,
     "fsck": cmd_fsck,
     "status": cmd_status,
@@ -2159,7 +2787,7 @@ def main(argv, root=None):
         print(HELP)
         return 0
     if argv[0] == "--version":
-        print("wb v3.2.1")
+        print("wb v3.3")
         return 0
     command = argv[0]
     handler = COMMANDS.get(command)

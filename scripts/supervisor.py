@@ -4,7 +4,10 @@
 # 设计要点（参考 ARTEX 的生命周期模型，保持 V2 的轻量文件式状态）：
 #   - 一个工作区只有一个 supervisor；生命周期状态只有一个写者。
 #   - 状态 = runs/supervisor/state.json（原子快照）+ journal.jsonl（追加事件，事件带完整快照）。
-#   - 每程（leg）新会话；同一程崩溃/超时/API 等待恢复时保留 session_id 并 --resume。
+#   - 每程（leg）新会话；同一程崩溃/超时/短 API 等待恢复时保留 session_id 并 --resume。
+#   - VMR_LEG_MAX_SECONDS（默认 8h）到时先跑一次 settle turn，再强制结程开新会话。
+#   - VMR_API_WAIT_NEW_LEG_SECONDS（默认 30min）或 leg 已超时：等待结束后不再 resume 旧会话。
+#   - 结构化 checkpoint（state/checkpoint.json）结程校验；有效时可由 wb handoff render 兜底生成 HANDOFF。
 #   - .stop = 本程里程碑结束请求（supervisor 消费后归档；缺 HANDOFF 只告警不阻塞）。
 #   - .alldone = 提交待独立验收（进入 SUBMITTED，绝不自行判定 ACCEPTED）。
 #   - .halt = 人工停止（永不自动删除；再次启动前需人工移除）。
@@ -101,6 +104,10 @@ def default_state(budget_hours: float, extra_args, status: str = "RUNNING") -> d
         "leg": 0,
         "session_id": None,
         "leg_started_at": None,
+        "leg_max_seconds": None,
+        "leg_settle_started": False,
+        "leg_settle_done": False,
+        "leg_end_reason": None,
         "leg_ledger_before": None,
         "leg_gaps_mtime": None,
         "active_run_seconds": 0.0,
@@ -109,6 +116,7 @@ def default_state(budget_hours: float, extra_args, status: str = "RUNNING") -> d
         "paused_reason": None,
         "waiting_reason": None,
         "waiting_until": None,
+        "waiting_since": None,
         "api_failures": 0,
         "consecutive_failures": 0,
         "stop_reason": None,
@@ -117,6 +125,11 @@ def default_state(budget_hours: float, extra_args, status: str = "RUNNING") -> d
         "last_handoff": None,
         "last_handoff_at": None,
         "handoff_missing": False,
+        "handoff_auto": False,
+        "last_checkpoint": None,
+        "last_checkpoint_at": None,
+        "checkpoint_missing": False,
+        "checkpoint_problems": [],
         "empty_legs": 0,
         "pending_leg_end": False,
         "settle_done": False,
@@ -171,6 +184,80 @@ def file_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+CHECKPOINT_REQUIRED_PATHS = (
+    ("summary", "progress"),
+    ("chain", "current"),
+    ("chain", "weakest_link"),
+    ("chain", "weakest_link_changed"),
+    ("next_prereg", "weakest_link_step"),
+    ("next_prereg", "hypothesis"),
+    ("next_prereg", "static_basis"),
+    ("next_prereg", "observable"),
+    ("next_prereg", "target_state"),
+    ("hygiene", "target_state"),
+)
+CHECKPOINT_WEAKEST_STEPS = ("read", "leak", "write", "control", "chain")
+CHECKPOINT_TARGET_STATES = ("fresh-boot", "primed", "restored", "unknown")
+
+
+def read_checkpoint(root: Path) -> dict:
+    """读取并轻量校验 structured checkpoint（与 wb_lib.checkpoint 同构，不依赖 wb）。
+
+    返回 {exists, ok, path, data, error, problems, mtime, updated_at}。
+    """
+    path = root / "state" / "checkpoint.json"
+    info = {
+        "exists": path.exists(),
+        "ok": False,
+        "path": path,
+        "data": None,
+        "error": None,
+        "problems": [],
+        "mtime": file_mtime(path) if path.exists() else 0.0,
+        "updated_at": None,
+    }
+    if not info["exists"]:
+        info["problems"] = ["state/checkpoint.json is missing"]
+        return info
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        info["error"] = f"invalid checkpoint JSON: {exc}"
+        info["problems"] = [info["error"]]
+        return info
+    if not isinstance(data, dict):
+        info["error"] = "checkpoint JSON must be an object"
+        info["problems"] = [info["error"]]
+        return info
+    info["data"] = data
+    info["updated_at"] = data.get("updated_at")
+    problems = []
+    for parts in CHECKPOINT_REQUIRED_PATHS:
+        cur = data
+        for part in parts:
+            cur = cur.get(part) if isinstance(cur, dict) else None
+        if cur is None or (isinstance(cur, str) and not cur.strip()) or cur == []:
+            problems.append(".".join(parts) + " is missing")
+    chain = data.get("chain") if isinstance(data.get("chain"), dict) else {}
+    changed = chain.get("weakest_link_changed")
+    if changed is not None and not isinstance(changed, bool):
+        problems.append("chain.weakest_link_changed must be true/false")
+    prereg = data.get("next_prereg") if isinstance(data.get("next_prereg"), dict) else {}
+    step = prereg.get("weakest_link_step")
+    if isinstance(step, str) and step.strip() and step not in CHECKPOINT_WEAKEST_STEPS:
+        problems.append("next_prereg.weakest_link_step must be one of " + "/".join(CHECKPOINT_WEAKEST_STEPS))
+    for label, obj, key in (
+        ("next_prereg.target_state", prereg, "target_state"),
+        ("hygiene.target_state", data.get("hygiene") if isinstance(data.get("hygiene"), dict) else {}, "target_state"),
+    ):
+        value = obj.get(key)
+        if isinstance(value, str) and value.strip() and value not in CHECKPOINT_TARGET_STATES:
+            problems.append(label + " must be one of " + "/".join(CHECKPOINT_TARGET_STATES))
+    info["problems"] = problems
+    info["ok"] = not problems
+    return info
 
 
 def parse_env_file(path: Path) -> dict:
@@ -787,15 +874,25 @@ class Supervisor:
                     "extra_args": self.extra_args,
                     "session_id": None,
                     "leg_started_at": None,
+                    "leg_max_seconds": None,
+                    "leg_settle_started": False,
+                    "leg_settle_done": False,
+                    "leg_end_reason": None,
                     "pending_leg_end": False,
                     "settle_done": False,
                     "paused_reason": None,
                     "waiting_reason": None,
                     "waiting_until": None,
+                    "waiting_since": None,
                     "api_failures": 0,
                     "consecutive_failures": 0,
                     "empty_legs": 0,
                     "handoff_missing": False,
+                    "handoff_auto": False,
+                    "last_checkpoint": None,
+                    "last_checkpoint_at": None,
+                    "checkpoint_missing": False,
+                    "checkpoint_problems": [],
                     "last_error": None,
                 }
             )
@@ -954,6 +1051,40 @@ class Supervisor:
             f"remaining={remaining // 60}min "
             f"deadline={now_iso(self.state.get('deadline_at'))}",
         ]
+        leg_started = self.state.get("leg_started_at")
+        if leg_started:
+            leg_elapsed = max(0, int(now - float(leg_started)))
+            leg_max = float(self.state.get("leg_max_seconds") or 0)
+            max_label = f"{int(leg_max // 60)}min" if leg_max > 0 else "off"
+            lines.append(
+                f"leg_elapsed={leg_elapsed // 60}min leg_max={max_label} "
+                f"leg_settle={'yes' if self.state.get('leg_settle_started') else 'no'}"
+            )
+            if leg_max > 0 and leg_elapsed >= leg_max:
+                lines.append(
+                    "本程已达 leg_max：请立即用 ./wb checkpoint set ... 写全结构化 checkpoint，"
+                    "再 ./wb handoff render --force 生成本程 HANDOFF；supervisor 将结束本程并开新会话。"
+                )
+        cp = read_checkpoint(self.root)
+        if cp["ok"]:
+            cp_leg = (cp["data"] or {}).get("leg")
+            lines.append(
+                f"structured checkpoint: valid leg={cp_leg if cp_leg is not None else '-'} "
+                f"updated_at={cp.get('updated_at') or '-'}"
+            )
+        elif cp["exists"]:
+            lines.append(
+                "structured checkpoint INCOMPLETE/INVALID (state/checkpoint.json): "
+                + "; ".join(cp["problems"][:3])
+                + "；本程结束前用 ./wb checkpoint set ... 补全"
+            )
+        else:
+            lines.append(
+                "structured checkpoint 缺失（state/checkpoint.json）；本程结束前用 "
+                "./wb checkpoint set ... 写入字段，再 ./wb handoff render 生成 HANDOFF（自动视图）"
+            )
+        if self.state.get("checkpoint_missing"):
+            lines.append("上一程结束时 structured checkpoint 缺失或不完整；请先重读外部状态恢复现场。")
         if self.state.get("last_handoff"):
             if self.state.get("handoff_missing"):
                 lines.append(
@@ -961,7 +1092,8 @@ class Supervisor:
                     "请先重读 GAPS.md、CHAIN.md、ledger.jsonl 尾部恢复现场。"
                 )
             else:
-                lines.append(f"最近 HANDOFF: {self.state.get('last_handoff')}")
+                auto_note = "（由 checkpoint 自动渲染）" if self.state.get("handoff_auto") else ""
+                lines.append(f"最近 HANDOFF: {self.state.get('last_handoff')}{auto_note}")
         elif self.state.get("handoff_missing"):
             lines.append("上一程 HANDOFF 缺失；请先重读 GAPS.md、CHAIN.md、ledger.jsonl 尾部恢复现场。")
         if self.state.get("status") == "RUNNING" and self.state.get("leg_started_at") is None:
@@ -1001,6 +1133,7 @@ class Supervisor:
                     "PAUSED",
                     event="request",
                     paused_reason=str(reason or "operator_pause"),
+                    waiting_since=None,
                     request=command,
                     source=source,
                 )
@@ -1016,6 +1149,7 @@ class Supervisor:
                     paused_reason=None,
                     waiting_reason=None,
                     waiting_until=None,
+                    waiting_since=None,
                     request=command,
                     source=source,
                 )
@@ -1030,6 +1164,7 @@ class Supervisor:
                     event="request",
                     waiting_reason=None,
                     waiting_until=None,
+                    waiting_since=None,
                     request=command,
                     source=source,
                 )
@@ -1125,6 +1260,8 @@ class Supervisor:
         if archived is None:
             return
         self.state["pending_leg_end"] = True
+        if not self.state.get("leg_end_reason"):
+            self.state["leg_end_reason"] = ".stop"
         self._save("leg_end_requested", {"source": ".stop", "archived": str(archived.relative_to(self.root))})
         self._log("LEG END requested via .stop (handoff will be checked, not used as a stop gate)")
 
@@ -1211,10 +1348,15 @@ class Supervisor:
         self.state["leg_started_at"] = now_epoch()
         self.state["session_id"] = None
         self.state["settle_done"] = False
+        self.state["leg_settle_started"] = False
+        self.state["leg_settle_done"] = False
+        self.state["leg_end_reason"] = None
         self.state["pending_leg_end"] = False
+        leg_max = self._env_float("VMR_LEG_MAX_SECONDS", 28800.0)
+        self.state["leg_max_seconds"] = leg_max if leg_max > 0 else 0.0
         self.state["leg_ledger_before"] = count_ledger(self.root)
         self.state["leg_gaps_mtime"] = file_mtime(self.root / "GAPS.md")
-        self._save("leg_start", {"leg": self.state["leg"]})
+        self._save("leg_start", {"leg": self.state["leg"], "leg_max_seconds": self.state["leg_max_seconds"]})
         self._log(f"--- LEG {self.state['leg']} 开始（新会话）---")
 
     def _latest_handoff(self):
@@ -1228,6 +1370,42 @@ class Supervisor:
             size = 0
         return latest, file_mtime(latest), size
 
+    def _auto_handoff_from_checkpoint(self, leg):
+        """在 checkpoint 有效但 HANDOFF 缺失时，用 wb handoff render 生成兜底视图。"""
+        tools_wb = self.root / "tools" / "wb.py"
+        root_wb = self.root / "wb"
+        if tools_wb.is_file():
+            cmd = [sys.executable, str(tools_wb)]
+        elif root_wb.is_file():
+            cmd = [str(root_wb)]
+        else:
+            return None
+        date = time.strftime("%Y-%m-%d", time.localtime())
+        rel = f"HANDOFF-{date}-leg{leg}-auto.md"
+        try:
+            proc = subprocess.run(
+                cmd + ["handoff", "render", "--out", rel, "--force"],
+                cwd=str(self.root),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+        except Exception as exc:
+            self._log(f"auto HANDOFF render failed: {exc}")
+            return None
+        out = self.root / rel
+        if proc.returncode != 0 or not out.is_file():
+            err = (proc.stderr or proc.stdout or "").strip().replace("\n", " ")[:300]
+            self._log(f"auto HANDOFF render failed rc={proc.returncode}: {err}")
+            return None
+        try:
+            if out.stat().st_size < 200:
+                return None
+        except OSError:
+            return None
+        self._log(f"auto HANDOFF rendered from checkpoint: {rel}")
+        return out
+
     def _handle_leg_end(self) -> None:
         if self.state.get("leg_started_at") is None:
             self.state["pending_leg_end"] = False
@@ -1236,13 +1414,44 @@ class Supervisor:
         now = now_epoch()
         leg_started = float(self.state.get("leg_started_at") or now)
         duration = now - leg_started
+        reason = self.state.get("leg_end_reason") or "unknown"
+
+        cp = read_checkpoint(self.root)
+        cp_exists = bool(cp.get("exists"))
+        cp_ok = bool(cp.get("ok"))
+        cp_fresh = cp_exists and float(cp.get("mtime") or 0.0) >= leg_started - 2.0
+        if cp_exists:
+            try:
+                self.state["last_checkpoint"] = cp["path"].relative_to(self.root).as_posix()
+            except Exception:
+                self.state["last_checkpoint"] = "state/checkpoint.json"
+            self.state["last_checkpoint_at"] = cp.get("updated_at") or now_iso(cp.get("mtime"))
+        self.state["checkpoint_missing"] = not cp_ok
+        self.state["checkpoint_problems"] = list(cp.get("problems") or [])
+        if cp_ok:
+            self._log(f"checkpoint ok ({self.state.get('last_checkpoint')})")
+        else:
+            self._log(
+                "WARN: structured checkpoint missing/incomplete: "
+                + "; ".join(self.state["checkpoint_problems"][:4])
+            )
+
         handoff, handoff_mtime, handoff_size = self._latest_handoff()
         handoff_ok = bool(handoff) and handoff_size >= 200 and handoff_mtime >= leg_started - 2.0
+        auto_handoff = False
+        if not handoff_ok and cp_ok and cp_fresh:
+            generated = self._auto_handoff_from_checkpoint(self.state.get("leg"))
+            if generated is not None:
+                auto_handoff = True
+                handoff, handoff_mtime, handoff_size = self._latest_handoff()
+                handoff_ok = bool(handoff) and handoff_size >= 200 and handoff_mtime >= leg_started - 2.0
+        self.state["handoff_auto"] = auto_handoff
         if handoff_ok:
             self.state["last_handoff"] = str(handoff.relative_to(self.root))
             self.state["last_handoff_at"] = now_iso(handoff_mtime)
             self.state["handoff_missing"] = False
-            self._log(f"HANDOFF ok: {self.state['last_handoff']} ({handoff_size} bytes)")
+            suffix = " (auto-rendered from checkpoint)" if auto_handoff else ""
+            self._log(f"HANDOFF ok: {self.state['last_handoff']} ({handoff_size} bytes){suffix}")
         else:
             self.state["handoff_missing"] = True
             if handoff:
@@ -1271,18 +1480,28 @@ class Supervisor:
 
         data = {
             "leg": self.state.get("leg"),
+            "reason": reason,
             "duration_s": round(duration, 1),
             "handoff": self.state.get("last_handoff"),
             "handoff_ok": handoff_ok,
             "handoff_missing": self.state.get("handoff_missing"),
+            "handoff_auto": auto_handoff,
+            "checkpoint_ok": cp_ok,
+            "checkpoint_fresh": cp_fresh,
+            "checkpoint_problems": self.state.get("checkpoint_problems"),
             "empty_leg": empty_leg,
             "empty_legs": self.state.get("empty_legs"),
             "stop": stop_now,
         }
         self.state["pending_leg_end"] = False
         self.state["leg_started_at"] = None
+        self.state["leg_max_seconds"] = None
+        self.state["leg_settle_started"] = False
+        self.state["leg_settle_done"] = False
+        self.state["leg_end_reason"] = None
         self.state["session_id"] = None
         self.state["settle_done"] = False
+        self.state["waiting_since"] = None
         self._save("leg_end", data)
         if stop_now:
             self._log("STOP: too many consecutive empty legs")
@@ -1301,6 +1520,8 @@ class Supervisor:
         self.state["api_failures"] = failures
         self.state["waiting_reason"] = kind
         self.state["waiting_until"] = until
+        if not self.state.get("waiting_since"):
+            self.state["waiting_since"] = time.time()
         self.state["last_error"] = message
         self._save(
             "waiting_api",
@@ -1309,6 +1530,7 @@ class Supervisor:
                 "failures": failures,
                 "retry_at": now_iso(until),
                 "delay_s": round(delay, 1),
+                "waiting_since": now_iso(self.state["waiting_since"]),
                 "error": message[:1000],
             },
         )
@@ -1328,6 +1550,9 @@ class Supervisor:
         if kind == "settle":
             remaining = float(self.state.get("deadline_at") or now_epoch()) - time.time()
             turn_timeout = max(5.0, min(turn_timeout, remaining))
+            if self.state.get("leg_settle_started"):
+                leg_settle_timeout = self._env_float("VMR_LEG_SETTLE_TIMEOUT", 600.0)
+                turn_timeout = max(5.0, min(turn_timeout, leg_settle_timeout))
 
         try:
             proc, info, out_path, err_path = self._spawn_child(kind, prompt, resume_sid)
@@ -1415,6 +1640,9 @@ class Supervisor:
             return
 
         if timed_out:
+            if kind == "settle" and self.state.get("leg_settle_started"):
+                self.state["leg_settle_done"] = True
+                self._save("leg_settle_timeout", {"leg": self.state.get("leg")})
             self._log("turn timeout recorded; will resume same session" if self.state.get("session_id") else "turn timeout recorded; boot will retry")
             return
 
@@ -1439,8 +1667,11 @@ class Supervisor:
             return
 
         self.state["consecutive_failures"] = 0
+        self.state["waiting_since"] = None
         if kind == "settle":
             self.state["settle_done"] = True
+            if self.state.get("leg_settle_started"):
+                self.state["leg_settle_done"] = True
         result_text = parsed.get("result")
         if isinstance(result_text, str) and result_text:
             self._log("result: " + result_text[-1500:])
@@ -1483,13 +1714,38 @@ class Supervisor:
                 until = float(self.state.get("waiting_until") or 0)
                 now = time.time()
                 if now >= until:
-                    self._set_status(
-                        "RUNNING",
-                        event="api_wait_done",
-                        waiting_reason=None,
-                        waiting_until=None,
-                    )
-                    self._log("API wait complete; resuming")
+                    waiting_since = float(self.state.get("waiting_since") or now)
+                    waited = max(0.0, now - waiting_since)
+                    leg_started = self.state.get("leg_started_at")
+                    leg_elapsed = max(0.0, now - float(leg_started)) if leg_started else 0.0
+                    leg_max = float(self.state.get("leg_max_seconds") or 0)
+                    wait_new_leg = self._env_float("VMR_API_WAIT_NEW_LEG_SECONDS", 1800.0)
+                    wait_trigger = wait_new_leg > 0 and waited >= wait_new_leg
+                    leg_trigger = leg_max > 0 and leg_started is not None and leg_elapsed >= leg_max
+                    if leg_started is not None and (wait_trigger or leg_trigger):
+                        reason = "api_wait_leg_max" if leg_trigger else "api_wait"
+                        self.state["leg_end_reason"] = reason
+                        self.state["pending_leg_end"] = True
+                        self._set_status(
+                            "RUNNING",
+                            event="api_wait_new_leg",
+                            waiting_reason=None,
+                            waiting_until=None,
+                            waiting_since=None,
+                            source=reason,
+                            waited_s=round(waited, 1),
+                        )
+                        self._log(
+                            f"API wait {round(waited, 1)}s ({reason}); ending leg and starting fresh session"
+                        )
+                    else:
+                        self._set_status(
+                            "RUNNING",
+                            event="api_wait_done",
+                            waiting_reason=None,
+                            waiting_until=None,
+                        )
+                        self._log("API wait complete; resuming")
                 else:
                     time.sleep(min(0.2, max(0.01, until - now)))
                 continue
@@ -1504,6 +1760,39 @@ class Supervisor:
 
             if self.state.get("leg_started_at") is None:
                 self._start_leg()
+                continue
+
+            leg_started = float(self.state.get("leg_started_at"))
+            leg_max = float(self.state.get("leg_max_seconds") or 0)
+            leg_elapsed = time.time() - leg_started
+            if leg_max > 0 and leg_elapsed >= leg_max:
+                if self.state.get("leg_settle_done"):
+                    self.state["leg_end_reason"] = "leg_max"
+                    self.state["pending_leg_end"] = True
+                    self._save(
+                        "leg_end_due",
+                        {
+                            "leg": self.state.get("leg"),
+                            "reason": "leg_max",
+                            "elapsed_s": round(leg_elapsed, 1),
+                            "leg_max_seconds": leg_max,
+                        },
+                    )
+                    continue
+                if not self.state.get("leg_settle_started"):
+                    self.state["leg_settle_started"] = True
+                    self._save(
+                        "leg_settle_start",
+                        {
+                            "leg": self.state.get("leg"),
+                            "elapsed_s": round(leg_elapsed, 1),
+                            "leg_max_seconds": leg_max,
+                        },
+                    )
+                    self._log(
+                        f"LEG MAX reached ({round(leg_elapsed, 1)}s >= {leg_max}s); running settle turn"
+                    )
+                self._run_turn("settle")
                 continue
 
             if self.state.get("session_id") is None:
