@@ -460,6 +460,25 @@ class WorkbenchTest(unittest.TestCase):
         self.run_wb("submit")
         self.assertTrue((self.root / ".alldone").exists())
 
+    def test_v32_templates_and_subagent_dedupe_guidance(self):
+        version = self.run_wb("--version", check=True).stdout.strip()
+        self.assertEqual(version, "wb v3.2")
+        templates = REPO / "templates"
+        expected = {
+            "HANDOFF-TEMPLATE.md": ["预注册草稿", "验收对照", "reopen_if"],
+            "PREREGISTRATION-TEMPLATE.md": ["单一假设", "静态依据", "预期可观测量", "preconditions"],
+            "PRIMITIVE-TEMPLATE.md": ["能力表", "宽度 / 方向 / 窗口", "严格复现次数"],
+            "WRITEBACK-TEMPLATE.md": ["surface", "symbol / interface", "static_refs", "exp_id", "boundary", "evidence", "claim"],
+        }
+        for name, needles in expected.items():
+            text = (templates / name).read_text(encoding="utf-8")
+            for needle in needles:
+                self.assertIn(needle, text, f"{name} missing {needle}")
+        for name in ("v3-recon", "v3-analyst", "v3-verify", "v3-experiment"):
+            text = (REPO / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
+            self.assertIn("duplicate_of", text)
+        self.assertIn("templates/HANDOFF-TEMPLATE.md", (REPO / "scripts" / "supervisor.py").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

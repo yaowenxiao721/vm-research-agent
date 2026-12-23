@@ -2097,7 +2097,7 @@ def main(argv, root=None):
         print(HELP)
         return 0
     if argv[0] == "--version":
-        print("wb v3.1")
+        print("wb v3.2")
         return 0
     command = argv[0]
     handler = COMMANDS.get(command)

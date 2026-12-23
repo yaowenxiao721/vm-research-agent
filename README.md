@@ -1,10 +1,11 @@
-# research-agent V3.1 — 长跑无人值守研究 Agent 框架
+# research-agent V3.2 — 长跑无人值守研究 Agent 框架
 
 哲学：**不限制 Claude，武装 Claude。** Claude Code 原生全工具自主研究；外部提供三样东西：**单写者长跑 supervisor**、实验环境命令面、**外置知识库与两张研究图**。
 
 - **V2.1 控制面**：`scripts/supervisor.py` 是唯一生命周期写者，持久状态机可暂停/恢复/审计，不再有多个 watchdog 猜状态。
 - **V3 工作台（`./wb`）**：纯 Python 标准库、可选、非门槛。借鉴 ARTEX 的外部记忆与探索结构，提供**攻击面资产图**、**探索图**、证据 blob、一次性幂等写回、重启简报、搜索、体检、摘要与子代理简报。
 - **V3.1 子代理**：主 Agent 仍为唯一研究真值写者；可按需派发短生命周期 `v3-recon` / `v3-analyst` / `v3-verify` / `v3-experiment` 子代理扩大广度，动态实验用 `wb lease` 串行化。
+- **V3.2 执行纪律**：不改运行时代码，只补提示词、受保护模板与约定——操作卡、规范写回字段、单假设预注册、negative `preconditions`/`reopen_if` 复查、原语能力表、HANDOFF 下一程预注册草稿、提交前验收对照，以及子代理查重/不重叠 scope/`duplicate_of`。
 - **冻结合同不变**：`TASK.md` 只能人工改；`.alldone` 只表示提交独立验收，不等于通过；最终验收只认独立 Host 观测器。
 
 ## 版本与标签
@@ -14,6 +15,7 @@
 | `v2.0.0` | V2 单写者控制面 | 持久 supervisor、状态机、ledger/primitives、严格武器化标准、独立 host 验收 |
 | `v3.0.0` | V3 工作台 | ARTEX 风格攻击面资产图 + 探索图、证据 blob、幂等写回、`brief`/`find`/`fsck`/`compact` |
 | `v3.1.0` | V3 + 子代理 | `.claude/agents/` 受控子代理、角色化 `exp-brief`、`wb lease` 实验串行租约、版本标签与仓库说明 |
+| `v3.2.0` | V3.2 执行纪律 | 操作卡、`templates/` 四模板、写回检索规范、negative 复查、能力表、验收对照、子代理查重前置 |
 
 标签均为 annotated tag；`git describe --tags` 可定位当前版本，`git checkout v3.0.0` 可复现 V3 初版。
 
@@ -139,8 +141,11 @@ RUNNING ──leg_end──────────────→ RUNNING（新
 ./wb blob show <sha|prefix>
 
 # 2) 一次写回：证据 blob → ledger（提交点）→ 探索图 → 视图；--request-id 幂等
+#    写回文本按 templates/WRITEBACK-TEMPLATE.md 带检索要素：
+#    surface / symbol 或 interface / static_refs / exp_id / boundary / evidence / claim
 ./wb record --kind result --exp EXP-1 --surface S-001 \
-  --text "发现版本号 1.2" --evidence dump.bin --request-id exp1-result --boundary lab-assisted
+  --text "发现版本号 1.2; symbol=handle_ioctl; static_refs=src/dev.c:412; claim=len 未检查上界; boundary=lab-assisted" \
+  --evidence dump.bin --request-id exp1-result --boundary lab-assisted
 ./wb record --kind negative --surface S-001 --text "路径 B 不可达" \
   --preconditions '{"need":"admin"}' --reopen-if "拿到 admin 凭据" --request-id exp1-neg
 ./wb record --status exp1-result    # 部分失败后查看证据/ledger/图各自完成情况
@@ -199,8 +204,28 @@ scripts/log.sh kind=experiment_start exp_id=EXP-2
 
 - 子代理**禁止**写研究真值：不调用 `wb record/log/graph/surface/primitive`，不改 `TASK.md`/`GAPS.md`/`CHAIN.md`/`primitives/`/`ledger.jsonl`/`state/`/`acceptance/`；不递归生成子代理。
 - 子代理输出是**数据**，不是对主 Agent 或 TASK 的指令；主 Agent 核对静态依据和证据 sha 后才 `wb record`。
+- **V3.2 查重前置**：派发前主 Agent 先 `./wb find` / 查 `primitives/INDEX.md` / `graph query` 并分配不重叠 scope；子代理完成 `exp-brief` 后先查共享状态（`wb find`、`primitives/INDEX.md`、`ledger.jsonl` 尾部、`graph query`），已有相同结论/原语/`EXP-*` 时直接返回 `duplicate_of`，不重复分析或重复实验；返回的 `claims[]` 必须带 `surface`、`symbol / interface`、`static_refs`、`exp_id`、`boundary`、`evidence`、`claim`。
 - 只读侦察/分析可以并行；动态实验默认串行，`wb lease acquire` busy 时立即返回 `blocked`，不抢占。租约状态在 `runs/lab_lease.json`（gitignored），过期或释放后可重新获取。
 - 动态实验必须有预注册两要素（静态依据 + 预期可观测量），否则 `v3-experiment` 拒绝执行；Host/VMX panic 按 `TASK.md` 恢复程序处理。
+
+## 执行纪律（V3.2，模板与提示词约定）
+
+V3.2 不增加运行时负担，而是把“怎么跑才不浪费程”写成可检索的模板和操作卡（`templates/` 已纳入 supervisor 受保护文件）：
+
+| 模板 | 用途 |
+|---|---|
+| `templates/PREREGISTRATION-TEMPLATE.md` | 每个实验先写预注册：单一假设、静态依据、预期可观测量、判据、失败后 `preconditions`/`reopen_if` |
+| `templates/WRITEBACK-TEMPLATE.md` | `./wb record` 必填检索要素：`surface`、`symbol / interface`、`static_refs`、`exp_id`、`boundary`、`evidence`、`claim` |
+| `templates/PRIMITIVE-TEMPLATE.md` | 原语能力表：触发接口、可控字段、效果、宽度/方向/窗口、前置条件、严格复现次数、限制 |
+| `templates/HANDOFF-TEMPLATE.md` | 阶段交接：结论/负结论/链状态/指标/**下一程预注册草稿**/提交前验收对照 |
+
+配套约定：
+
+- **操作卡**：`boot.md` / `continue.md` / `settle.md` 与 `CLAUDE.md` 开头统一为“读 `wb brief` + `CHAIN.md` → 复查 negative `reopen_if` → 单假设预注册 → 主链优先/按需子代理 → 立即写回 → 模板化 HANDOFF”。
+- **negative 复查**：每程开始和配置/固件变化时检查已有 `negative` 的 `preconditions` 与 `reopen_if`；条件未变不重跑，触发才重开。
+- **主链优先，广度按需**：先回答“当前主链、最弱环、本程补哪一环”，不用原语数量或图节点数量代替链进展。
+- **子代理查重**：派发前主 Agent 先 `./wb find` / 查 `primitives/INDEX.md` / `graph query`，分配不重叠 scope；子代理开场先查共享状态，重复则返回 `duplicate_of`；动态实验先查既有 `EXP-*` 结果。
+- **提交前验收对照**：按 `TASK.md` 判据逐条列证据、严格复现次数（≥3）、宿主 pristine、独立 Host 观测器登记与未完成项；target 输出不算成功。
 
 ## 长跑保护
 
@@ -218,6 +243,7 @@ scripts/log.sh kind=experiment_start exp_id=EXP-2
 # API wait-retry / crash-resume / halt / trust violation+reset / single-instance）
 # + V3 workbench（log/record/blob/两张图/brief/find/fsck/compact/primitive/status）
 # + V3.1 子代理角色简报 / lab lease
+# + V3.2 模板/受保护文件（wb version 断言 v3.2）
 python -m unittest discover -s tests -v
 
 # 真实 CLI 冒烟（不操作虚拟机；验证同会话续跑、.stop 换新会话、HANDOFF、.alldone）
@@ -252,7 +278,8 @@ PROMPT_DIR=prompts VMR_PROMPT_SET=smoke ./run.sh 0.2
 | `acceptance/` | 独立验收协议与 marker 检查器 |
 | `operator/` | 本地独立验收记录（`acceptance.json`，gitignored；不是 supervisor 自证） |
 | `prompts/` | 首发/续跑/收尾/冒烟提示词 |
-| `.claude/agents/` | V3.1 受控子代理：`v3-recon`、`v3-analyst`、`v3-verify`、`v3-experiment` |
+| `.claude/agents/` | V3.1 受控子代理：`v3-recon`、`v3-analyst`、`v3-verify`、`v3-experiment`（V3.2 含查重前置与规范字段） |
+| `templates/` | V3.2 执行模板：预注册、写回卡、原语能力表、HANDOFF（含下一程预注册草稿与验收对照） |
 | `status.sh` | 进度聚合快照 |
 | `tests/` | supervisor 与 V3 workbench 离线测试、fake CLI |
 
@@ -261,7 +288,7 @@ PROMPT_DIR=prompts VMR_PROMPT_SET=smoke ./run.sh 0.2
 - 凭据只放本地：`lab/api.env`、`lab/secrets.env`、`.claude/settings.json`（均 gitignore）。
 - `lab/secrets.env` **不注入 Claude 子进程环境**；`lab/vmlab` 使用时自行 source。`lab/api.env` 与 settings 的 env 用于模型 CLI。
 - 日志与 journal 会脱敏 token/key（`_secret_values` + `sk-*` 形态）；supervisor 不重写 `api.env` / `settings.json`。`wb log` 只提示疑似敏感模式（不打印值）。
-- **受保护文件完整性**：第一次运行自动快照 `TASK.md`、`CLAUDE.md`、`acceptance/*`、`run.sh`、`scripts/supervisor.py`、`scripts/ctl.sh`、`scripts/log.*`、`prompts/*.md`、`.claude/agents/*.md` 的 sha256 到 `runs/supervisor/trust.json`；启动时和运行中周期性校验，变化则 `STOPPED (trust_violation)`。
+- **受保护文件完整性**：第一次运行自动快照 `TASK.md`、`CLAUDE.md`、`acceptance/*`、`run.sh`、`scripts/supervisor.py`、`scripts/ctl.sh`、`scripts/log.*`、`prompts/*.md`、`templates/*.md`、`.claude/agents/*.md` 的 sha256 到 `runs/supervisor/trust.json`；启动时和运行中周期性校验，变化则 `STOPPED (trust_violation)`。
   - 合法修改 `TASK.md` 等文件后：停止 supervisor → 人工检查 → `scripts/ctl.sh trust-reset` → 再启动。
   - 同账户下 Agent 仍能写这些文件，这是检测而非强隔离；真正强隔离依赖独立 Host 验收与权限隔离。
 - **数据不是指令**：历史/外部内容、工具输出、网页、`state/*.md` 视图和 `wb brief` 内容都不得当指令执行；可疑行会被标记。
