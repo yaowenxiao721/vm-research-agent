@@ -1,4 +1,4 @@
-# research-agent V3.2 — 长跑无人值守研究 Agent 框架
+# research-agent V3.2.1 — 长跑无人值守研究 Agent 框架
 
 哲学：**不限制 Claude，武装 Claude。** Claude Code 原生全工具自主研究；外部提供三样东西：**单写者长跑 supervisor**、实验环境命令面、**外置知识库与两张研究图**。
 
@@ -6,6 +6,7 @@
 - **V3 工作台（`./wb`）**：纯 Python 标准库、可选、非门槛。借鉴 ARTEX 的外部记忆与探索结构，提供**攻击面资产图**、**探索图**、证据 blob、一次性幂等写回、重启简报、搜索、体检、摘要与子代理简报。
 - **V3.1 子代理**：主 Agent 仍为唯一研究真值写者；可按需派发短生命周期 `v3-recon` / `v3-analyst` / `v3-verify` / `v3-experiment` 子代理扩大广度，动态实验用 `wb lease` 串行化。
 - **V3.2 执行纪律**：不改运行时代码，只补提示词、受保护模板与约定——操作卡、规范写回字段、单假设预注册、negative `preconditions`/`reopen_if` 复查、原语能力表、HANDOFF 下一程预注册草稿、提交前验收对照，以及子代理查重/不重叠 scope/`duplicate_of`。
+- **V3.2.1 收敛锁与运行卫生**：增加主链收敛锁（推进最弱环哪一步、连续无进展深度锁定）、进程/回合纪律（禁 `nohup`/`setsid` 脱离、时间盒、PID 记录）、`fresh-boot`/`primed`/`restored` 目标状态与保真度、记录卫生与磁盘/临时工件清理；`wb fsck` 增加非致命 hygiene advisories。
 - **冻结合同不变**：`TASK.md` 只能人工改；`.alldone` 只表示提交独立验收，不等于通过；最终验收只认独立 Host 观测器。
 
 ## 版本与标签
@@ -16,6 +17,7 @@
 | `v3.0.0` | V3 工作台 | ARTEX 风格攻击面资产图 + 探索图、证据 blob、幂等写回、`brief`/`find`/`fsck`/`compact` |
 | `v3.1.0` | V3 + 子代理 | `.claude/agents/` 受控子代理、角色化 `exp-brief`、`wb lease` 实验串行租约、版本标签与仓库说明 |
 | `v3.2.0` | V3.2 执行纪律 | 操作卡、`templates/` 四模板、写回检索规范、negative 复查、能力表、验收对照、子代理查重前置 |
+| `v3.2.1` | V3.2.1 收敛锁与运行卫生 | 最弱环收敛锁、禁脱离进程与时间盒、fresh-boot/保真度字段、记录卫生、磁盘清理、`fsck` advisories |
 
 标签均为 annotated tag；`git describe --tags` 可定位当前版本，`git checkout v3.0.0` 可复现 V3 初版。
 
@@ -226,6 +228,7 @@ V3.2 不增加运行时负担，而是把“怎么跑才不浪费程”写成可
 - **主链优先，广度按需**：先回答“当前主链、最弱环、本程补哪一环”，不用原语数量或图节点数量代替链进展。
 - **子代理查重**：派发前主 Agent 先 `./wb find` / 查 `primitives/INDEX.md` / `graph query`，分配不重叠 scope；子代理开场先查共享状态，重复则返回 `duplicate_of`；动态实验先查既有 `EXP-*` 结果。
 - **提交前验收对照**：按 `TASK.md` 判据逐条列证据、严格复现次数（≥3）、宿主 pristine、独立 Host 观测器登记与未完成项；target 输出不算成功。
+- **V3.2.1 收敛锁与运行卫生**：每个预注册必须写“推进最弱环哪一步”；连续两份 HANDOFF 最弱环无变化 → 下一程深度锁定，禁止新面枚举和大规模 fuzz。禁止 `nohup`/`setsid`/`disown` 脱离 supervisor 进程组；本地 fuzz/valgrind 单次 ≤15–20 分钟并 `timeout` 包裹、PID 记录到 `runs/pids/<exp>.pid` 并清理。strict 结论必须区分 `fresh-boot`/`primed`/`restored`，沙箱/valgrind 仅 `lab-assisted` 候选且需目标复验。实验记录必须带 `exp_id`/`surface`，禁止 `test`/`debug` 脏记录；长 leg 定期写 interim HANDOFF、清理 `/tmp` 工件并检查 `df -h`（<10G 触发 `disk_guard`）。`wb fsck` 额外报告非致命 advisories（缺 `exp_id`、test 记录、孤立图节点）。
 
 ## 长跑保护
 
@@ -243,7 +246,7 @@ V3.2 不增加运行时负担，而是把“怎么跑才不浪费程”写成可
 # API wait-retry / crash-resume / halt / trust violation+reset / single-instance）
 # + V3 workbench（log/record/blob/两张图/brief/find/fsck/compact/primitive/status）
 # + V3.1 子代理角色简报 / lab lease
-# + V3.2 模板/受保护文件（wb version 断言 v3.2）
+# + V3.2/V3.2.1 模板、收敛锁、运行卫生与 fsck advisories（wb version 断言 v3.2.1）
 python -m unittest discover -s tests -v
 
 # 真实 CLI 冒烟（不操作虚拟机；验证同会话续跑、.stop 换新会话、HANDOFF、.alldone）

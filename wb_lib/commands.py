@@ -1985,6 +1985,60 @@ def cmd_fsck(root: Path, args):
     for warning in prim_warnings:
         add_issue("primitive_frontmatter", warning.get("file"), None, warning.get("message"))
 
+    # hygiene advisories (non-fatal; do not change fsck ok/exit semantics)
+    advisories = []
+
+    def add_advisory(kind, file, line, message):
+        advisories.append({"type": kind, "file": file, "line": line, "message": message})
+
+    record_kinds = {"result", "finding", "negative", "fact", "hint"}
+    missing_exp = []
+    dirty_entries = []
+    for lineno, obj in _items:
+        kind = obj.get("kind")
+        record_kind = obj.get("record_kind")
+        text = str(obj.get("text") if obj.get("text") is not None else obj.get("note") or "").strip()
+        if (record_kind in record_kinds or kind in record_kinds) and not obj.get("exp_id"):
+            missing_exp.append((lineno, record_kind or kind))
+        if kind == "test" or text.lower() in ("test", "debug", "probe"):
+            dirty_entries.append((lineno, text[:40]))
+    if missing_exp:
+        add_advisory(
+            "ledger_missing_exp",
+            "ledger.jsonl",
+            None,
+            f"{len(missing_exp)} experiment-related event(s) lack exp_id (lines: "
+            + ", ".join(str(ln) for ln, _ in missing_exp[:20])
+            + (" ..." if len(missing_exp) > 20 else "")
+            + ")",
+        )
+    if dirty_entries:
+        add_advisory(
+            "ledger_test_entry",
+            "ledger.jsonl",
+            None,
+            f"{len(dirty_entries)} test/debug-like event(s) in ledger (lines: "
+            + ", ".join(str(ln) for ln, _ in dirty_entries[:20])
+            + ")",
+        )
+    active_nodes = {nid: n for nid, n in graph.nodes.items() if not n.get("_deleted")}
+    connected = set()
+    for edge in graph.edges.values():
+        if edge.get("_deleted"):
+            continue
+        connected.add(edge.get("from"))
+        connected.add(edge.get("to"))
+    isolated = [nid for nid in active_nodes if nid not in connected]
+    if isolated:
+        add_advisory(
+            "graph_isolated_nodes",
+            "state/exploration.jsonl",
+            None,
+            f"{len(isolated)} active node(s) have no edges: "
+            + ", ".join(isolated[:20])
+            + (" ..." if len(isolated) > 20 else ""),
+        )
+
     if fix:
         if orphan_shas or index_errors or any(i["type"] in ("evidence_orphan", "evidence_index_json", "evidence_index") for i in issues):
             rebuilt = []
@@ -2035,9 +2089,11 @@ def cmd_fsck(root: Path, args):
         "ok": len(unresolved) == 0,
         "issues": issues,
         "fixed": fixed,
+        "advisories": advisories,
         "summary": {
             "issues": len(issues),
             "unresolved": len(unresolved),
+            "advisories": len(advisories),
             "nodes": len([n for n in graph.nodes.values() if not n.get("_deleted")]),
             "edges": len([e for e in graph.edges.values() if not e.get("_deleted")]),
             "evidence_indexed": len(valid_entries),
@@ -2058,9 +2114,15 @@ def cmd_fsck(root: Path, args):
                 print(f"  [{item['type']}] {loc}: {item['message']}")
         else:
             print("fsck: clean")
+        if advisories:
+            print("advisories (hygiene, non-fatal):")
+            for item in advisories:
+                loc = item["file"] + (f":{item['line']}" if item["line"] else "")
+                print(f"  [{item['type']}] {loc}: {item['message']}")
         print(
-            f"summary: issues={payload['summary']['issues']} nodes={payload['summary']['nodes']} "
-            f"edges={payload['summary']['edges']} evidence={payload['summary']['evidence_indexed']}"
+            f"summary: issues={payload['summary']['issues']} advisories={payload['summary']['advisories']} "
+            f"nodes={payload['summary']['nodes']} edges={payload['summary']['edges']} "
+            f"evidence={payload['summary']['evidence_indexed']}"
         )
     return 0 if len(unresolved) == 0 else 1
 
@@ -2097,7 +2159,7 @@ def main(argv, root=None):
         print(HELP)
         return 0
     if argv[0] == "--version":
-        print("wb v3.2")
+        print("wb v3.2.1")
         return 0
     command = argv[0]
     handler = COMMANDS.get(command)

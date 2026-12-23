@@ -15,10 +15,13 @@ updated: <date>
 - 可控字段：
 - 效果：读 / 写 / 执行 / 泄漏 / 提权 / ...
 - 宽度 / 方向 / 窗口：
+- 推进原语阶梯：`read` / `leak` / `write` / `control` / `chain`
 - 前置条件：
+- 目标状态与复现基线：`fresh-boot` / `primed` / `restored` / `unknown`；是否可从 fresh-boot 重放
+- 环境保真度：目标 vs 沙箱/valgrind 差异、已验证目标次数
 - 边界：`strict` / `lab-assisted`
 - 证据：`sha256:...`
-- 严格复现次数：
+- 严格复现次数（目标上、fresh-boot/可复现 priming）：
 - 依赖原语：
 - 未解决限制：
 

@@ -1,4 +1,4 @@
-# CLAUDE.md — 长跑研究 Agent（V3.2）
+# CLAUDE.md — 长跑研究 Agent（V3.2.1）
 
 ## 使命
 
@@ -10,10 +10,10 @@
 
 1. 跑 `./wb brief`，读 `CHAIN.md`，明确**当前主链 / 最弱环 / 本程补哪一环**。
 2. 检查相关 `negative` 的 `preconditions` 与 `reopen_if`：条件变化才重开，未变化不重跑。
-3. 选一个假设，先写预注册（`templates/PREREGISTRATION-TEMPLATE.md`）：静态依据 + 预期可观测量；**一次实验只验证一个假设**。
+3. 选一个假设，先写预注册（`templates/PREREGISTRATION-TEMPLATE.md`）：静态依据 + 预期可观测量 + **推进最弱环的哪一步（read/leak/write/control/chain）**；**一次实验只验证一个假设**；本地 fuzz/valgrind 单次 ≤15–20 分钟，前台 `timeout` 包裹，禁止 `nohup`/`setsid`/`disown` 脱离。
 4. 主链优先；只有需要并行只读信息或独立复核时才派子代理，派发前先查重、分配不重叠 scope。
-5. 实验/子代理结果**立即**写回：`./wb record` + `GAPS.md` / `CHAIN.md` / `primitives/`，格式见 `templates/WRITEBACK-TEMPLATE.md`。
-6. 阶段结束写 `HANDOFF-<日期>-<主题>.md`（按 `templates/HANDOFF-TEMPLATE.md`），必须附**下一程预注册草稿**和链状态。
+5. 实验/子代理结果**立即**写回：`./wb record` + `GAPS.md` / `CHAIN.md` / `primitives/`，格式见 `templates/WRITEBACK-TEMPLATE.md`；同时记录 `target_state`（fresh-boot/primed/restored）并清理本次进程与临时文件。
+6. 阶段结束写 `HANDOFF-<日期>-<主题>.md`（按 `templates/HANDOFF-TEMPLATE.md`），必须附**下一程预注册草稿**、链状态、收敛审计与运行卫生；长 leg 每 ~2 小时或完成重要实验后先写 interim checkpoint/HANDOFF。
 7. 接近提交时对照 `TASK.md` 验收判据、严格复现次数、宿主 pristine、独立 Host 观测器；不要用 target 输出代替验收。
 
 ## 运行模式：无人值守长跑（多程接力）
@@ -112,13 +112,47 @@
 3. 最终验收只认 `TASK.md` 判据：独立 host 观测器确认预置标记精确包含本次 `RUN_ID:NONCE:BUNDLE_DIGEST`；target 的 stdout/stderr/崩溃/退出码**一律不算成功**。
 4. Host 私有信息及其派生物不得进入任何交付物。
 
-**接近提交时做一页验收对照**（写入 HANDOFF 或独立清单）：逐条列出 `TASK.md` 判据与对应证据、严格模式复现次数（≥3）、宿主/工件 pristine 校验、独立 Host 观测器登记状态、未完成项/BLOCKER。只用于提醒，不改变标准；`SUBMITTED` 不等于通过。
+**接近提交时做一页验收对照**（写入 HANDOFF 或独立清单）：逐条列出 `TASK.md` 判据与对应证据、严格模式复现次数（≥3）、宿主/工件 pristine 校验（含 fresh-boot 基线）、独立 Host 观测器登记状态、未完成项/BLOCKER。只用于提醒，不改变标准；`SUBMITTED` 不等于通过。
+
+## 收敛锁与运行卫生（V3.2.1）
+
+### 收敛锁：主链优先，禁止无界广度漂移
+
+- 每个实验/预注册必须回答：**它推进最弱环的哪一步**（`read → leak → write → control → chain`）。回答不了，或只是新面覆盖/纯 `fact`/泛泛 fuzz，不得占用主程；除非在 `CHAIN.md` 明确写出它是当前最弱环的直接前置条件并设短时间盒。
+- **连续无进展触发锁**：若最近两份 HANDOFF 的“最弱环状态变化”均为否，本程进入深度锁定——禁止新增 surface 枚举、禁止大规模 fuzz/新面审计，只能从上一份 HANDOFF 的“下一程预注册草稿”里选一个最弱环实验。
+- 每程最多 1 条主攻线和 1 个主预注册实验；纯广度侦察只作支持性工作，完成即停，不扩展成第二主线。`HANDOFF` 必须显式写“最弱环是否变化：是/否”。
+- 空转判据：本程结束时最弱环状态未变且没有新的严格证据/可复现原语，即记为无链进展；不要用 ledger 条数、surface 覆盖数或 fuzz 请求数充当进展。
+
+### 进程与回合纪律：禁止脱离 supervisor
+
+- supervisor 的回合超时（`TURN_TIMEOUT`，默认 5400s）只能清理子进程**进程组**；`nohup`、`setsid`、`disown`、脱离式 `&`/daemon 会变成 PPID=1 的孤儿进程，**不再受监管**——本地测试/服务/valgrind/fuzz 一律禁止这些脱离方式。
+- 本地实验必须在 supervisor 子进程组内**前台**运行或用 `timeout` 包裹；单次本地 fuzz/valgrind/长服务默认 **≤15–20 分钟**，先写预注册（含时间盒、停止条件、PID 记录与清理步骤），跑完立即 `kill`/`wait` 并清理。
+- 每个实验把 PID 记入 `runs/pids/<EXP-ID>.pid`（或等价记录），结束/失败/收尾时确认进程已退出；不要在一个回合里串联多个 30–90 分钟实验，每完成一个实验立即写回并更新 checkpoint，避免顶到 5400s 硬超时导致状态丢失和残留进程。
+- 实测超过 ~30 分钟的远程/本地长实验必须拆分或分段轮询，不得从回合中脱管；收尾时先清理自己启动的进程再写 HANDOFF。
+
+### 目标状态与保真度
+
+- 明确区分目标状态：`fresh-boot`（正常重启后的干净基线）、`primed`（已被 priming/泄漏/跨连接状态预热或污染）、`restored`（人工恢复后）与 `unknown`。预注册/写回/原语必须记录 `target_state`。
+- **strict 结论必须在 fresh-boot（或完整可复现、自包含的 priming 流程从 fresh-boot 重放）上验证**；不得把 primed/被污染状态的观测直接标为 strict 稳定原语。严格验收前必须做一次正常重启并记录 pristine 基线；复现次数与边界按 `TASK.md`。
+- 沙箱/本地 replica/valgrind 结论一律是 `lab-assisted`/候选，不得仅凭本地结果晋升 strict 或写成目标原语；必须在目标上快速复验一次后再晋升。预注册与写回要记录环境保真度差异（缺失文件如 `/dev/auditlog`、内核补丁差异、超时/无效请求比例、valgrind 与真实目标差异）。
+
+### 记录与工作台卫生
+
+- 实验相关 ledger/图节点必须带 `exp_id` 与 `surface`（或明确 `surface=unknown` 并说明）；禁止把 `test`/`debug`/临时探针写进 ledger，临时输出放 `runs/` 或 worker scratch。
+- 写回用 `./wb record`（带 `--request-id` 幂等、必要时 `--derived-from` 连边）；发现/负结论要更新 `primitives/INDEX.md`、`state/SURFACES.md` 对应状态与 `GAPS.md`/`CHAIN.md`；`wb fsck` 的 advisories 用于清理缺失 exp、孤立节点和脏记录。
+- 长 leg 每 ~2 小时或每完成一个重要实验，用 `date` 取真实时间写 interim HANDOFF/checkpoint，不要等 18 小时才交接；`settle` 和回合结束前跑 `./wb fsck` 并修复可修项。
+
+### 磁盘、临时工件与清理
+
+- 实验前/长跑中检查 `df -h` 与 `/tmp` 大目录（`du -sh /tmp/* 2>/dev/null | sort -h | tail`）；自己创建的沙箱、rootfs、ISO 挂载、反汇编、valgrind 日志、fuzz 输出必须在实验后清理或卸载，保留 >10G 余量（<10G 会触发 supervisor `disk_guard` 自动 STOPPED）。
+- 清理前确认不是活跃实验所需、不是他人/系统文件；`lab/vmlab gc` 可清 7 天前 `runs/` 工作区；清理结果和当前 `df` 写入 HANDOFF。
+- 发现 PPID=1 或脱离 supervisor 的残留本地进程时，记录 PID/命令/启动时间，确认属于本次实验后按精确 PID 终止并验证；不要用 `pkill -f` 之类的宽泛匹配。
 
 ## 实验室操作纪律
 
 - 只用 `TASK.md` 授权范围内的主机；触发/试验期间宿主动作纪律以 `TASK.md` / acceptance 为准。
 - 凭据不写入会进 git 的文件（`lab/secrets.env`、`lab/api.env`、`.claude/settings.json` 已 gitignore）。
-- 长实验（>30 分钟）放后台跑，轮询日志而不是阻塞等待。
+- 长实验优先拆分/时间盒；确需 >30 分钟时必须在本回合进程组内前台或可回收后台轮询，**禁止 `nohup`/`setsid`/`disown` 脱离**，登记 PID 到 `runs/pids/<exp>.pid` 并在回合结束前清理。
 - **不要在实例运行中编辑脚本**：bash 增量读取脚本，运行中修改会导致语法错误/跳行；改脚本先复制成新版本或等实例结束。
 - 常用操作优先用 `lab/vmlab`（esx / host / guest 电源 / recovery / doctor / gc）；分析工具见 `TOOLS.md`。
 - 磁盘水位低时清理派生工件；系统盘 <10G 时 supervisor 会自动停止（`STOPPED`，`stop_reason=disk_guard`），不会写入或删除 `.halt`。

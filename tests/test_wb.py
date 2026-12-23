@@ -462,13 +462,13 @@ class WorkbenchTest(unittest.TestCase):
 
     def test_v32_templates_and_subagent_dedupe_guidance(self):
         version = self.run_wb("--version", check=True).stdout.strip()
-        self.assertEqual(version, "wb v3.2")
+        self.assertEqual(version, "wb v3.2.1")
         templates = REPO / "templates"
         expected = {
-            "HANDOFF-TEMPLATE.md": ["预注册草稿", "验收对照", "reopen_if"],
-            "PREREGISTRATION-TEMPLATE.md": ["单一假设", "静态依据", "预期可观测量", "preconditions"],
-            "PRIMITIVE-TEMPLATE.md": ["能力表", "宽度 / 方向 / 窗口", "严格复现次数"],
-            "WRITEBACK-TEMPLATE.md": ["surface", "symbol / interface", "static_refs", "exp_id", "boundary", "evidence", "claim"],
+            "HANDOFF-TEMPLATE.md": ["预注册草稿", "验收对照", "reopen_if", "收敛审计", "最弱环是否变化", "运行卫生", "fresh-boot"],
+            "PREREGISTRATION-TEMPLATE.md": ["单一假设", "静态依据", "预期可观测量", "preconditions", "推进最弱环", "target_state", "时间盒", "nohup"],
+            "PRIMITIVE-TEMPLATE.md": ["能力表", "宽度 / 方向 / 窗口", "严格复现次数", "环境保真度", "目标状态"],
+            "WRITEBACK-TEMPLATE.md": ["surface", "symbol / interface", "static_refs", "exp_id", "boundary", "evidence", "claim", "target_state", "derived-from"],
         }
         for name, needles in expected.items():
             text = (templates / name).read_text(encoding="utf-8")
@@ -478,6 +478,22 @@ class WorkbenchTest(unittest.TestCase):
             text = (REPO / ".claude" / "agents" / f"{name}.md").read_text(encoding="utf-8")
             self.assertIn("duplicate_of", text)
         self.assertIn("templates/HANDOFF-TEMPLATE.md", (REPO / "scripts" / "supervisor.py").read_text(encoding="utf-8"))
+        claude_text = (REPO / "CLAUDE.md").read_text(encoding="utf-8")
+        for needle in ("收敛锁与运行卫生", "最弱环是否变化", "nohup", "fresh-boot", "disk_guard"):
+            self.assertIn(needle, claude_text)
+
+    def test_fsck_hygiene_advisories_are_non_fatal(self):
+        self.jrun("record", "--kind", "result", "--text", "缺少 exp 的记录", "--request-id", "req-noexp", "--json")
+        self.run_wb("log", "kind=test", "note=test")
+        self.jrun("graph", "add-node", "--kind", "fact", "--text", "孤立节点", "--json")
+        clean = self.run_wb("fsck", "--json", check=True)
+        report = json.loads(clean.stdout)
+        self.assertTrue(report["ok"])
+        advisory_types = {a["type"] for a in report["advisories"]}
+        self.assertIn("ledger_missing_exp", advisory_types)
+        self.assertIn("ledger_test_entry", advisory_types)
+        self.assertIn("graph_isolated_nodes", advisory_types)
+        self.assertGreaterEqual(report["summary"]["advisories"], 3)
 
 
 if __name__ == "__main__":
