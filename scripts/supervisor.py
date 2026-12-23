@@ -57,6 +57,10 @@ PROTECTED_FILES = (
     "prompts/settle.md",
     "prompts/smoke-boot.md",
     "prompts/smoke-continue.md",
+    ".claude/agents/v3-recon.md",
+    ".claude/agents/v3-analyst.md",
+    ".claude/agents/v3-verify.md",
+    ".claude/agents/v3-experiment.md",
 )
 
 

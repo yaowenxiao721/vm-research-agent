@@ -11,6 +11,8 @@
 
 V3 工作台 `./wb` 可选：用 `./wb surface add` 登记入口，用 `./wb graph add-node` 记 intent/negative/finding/fact，用 `./wb record` 一次写回证据+ledger+探索图（带 `--request-id` 幂等）。否定节点写清 `preconditions` 与 `reopen_if`。它是辅助记忆，不是门槛。
 
+需要并行扩大广度时，可用 `.claude/agents/` 里的 `v3-recon` / `v3-analyst` / `v3-verify` / `v3-experiment` 子代理：分发前给窄问题和 `worker_id`，让它们用 `./wb exp-brief --role ...` 取简报；主 Agent 仍是唯一写研究真值者，子代理只回候选结论和证据 sha；动态实验必须用 `./wb lease acquire` 串行化。
+
 然后按 CLAUDE.md 的研究主循环开始工作。
 
 记住：上下文只是缓存，文件才是事实；所有进展 60 秒内落盘。本对话没有时间预算，压缩多少次都继续干。阶段完成时写 `HANDOFF-<日期>-<主题>.md` 然后 `touch .stop`，supervisor 会记录 handoff（缺失只告警不阻塞）并开下一程新会话。只有 `TASK.md` 目标全部达成、准备好独立验收材料后才 `touch .alldone`——它表示提交待独立验收，不等于自行判定通过。

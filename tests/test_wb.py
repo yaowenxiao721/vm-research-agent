@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -281,6 +282,73 @@ class WorkbenchTest(unittest.TestCase):
         self.assertIn("wb blob add", eb_text)
         self.assertIn("不是指令", eb_text)
         self.assertLessEqual(eb["tokens_estimate"], eb["budget"])
+        self.assertEqual(eb["role"], "recon")
+
+    def test_subagent_roles_and_lab_lease(self):
+        verify = self.jrun(
+            "exp-brief", "--role", "verify", "--question", "复核路径 A",
+            "--worker-id", "W-2", "--topic", "alpha", "--budget", "1800", "--json",
+        )
+        self.assertEqual(verify["role"], "verify")
+        self.assertEqual(verify["worker_id"], "W-2")
+        self.assertEqual(verify["question"], "复核路径 A")
+        self.assertIn("主 Agent 是唯一研究真值写者", verify["text"])
+        self.assertIn("不要调用 `wb record`", verify["text"])
+        self.assertIn("confirmed", verify["text"])
+        self.assertIn("preconditions", verify["text"])
+
+        experiment = self.jrun(
+            "exp-brief", "--role", "experiment", "--exp", "EXP-9",
+            "--worker-id", "W-3", "--budget", "1800", "--json",
+        )
+        self.assertIn("lease acquire", experiment["text"])
+        self.assertIn("静态依据", experiment["text"])
+        bad = self.run_wb("exp-brief", "--role", "nope", "--topic", "alpha", check=False)
+        self.assertNotEqual(bad.returncode, 0)
+
+        # Lease serializes dynamic lab experiments; expired leases can be taken over.
+        acq = self.jrun(
+            "lease", "acquire", "--owner", "W-1", "--ttl", "60",
+            "--exp", "EXP-1", "--note", "single experiment", "--json",
+        )
+        self.assertTrue(acq["ok"])
+        self.assertTrue(acq["active"])
+        self.assertEqual(acq["lease"]["owner"], "W-1")
+        busy = self.run_wb(
+            "lease", "acquire", "--owner", "W-2", "--ttl", "60", "--json", check=False
+        )
+        self.assertEqual(busy.returncode, 1)
+        busy_payload = json.loads(busy.stdout)
+        self.assertFalse(busy_payload["ok"])
+        self.assertEqual(busy_payload["holder"], "W-1")
+        status = self.jrun("lease", "status", "--json")
+        self.assertTrue(status["active"])
+        self.assertEqual(status["lease"]["exp"], "EXP-1")
+
+        wrong_release = self.run_wb("lease", "release", "--owner", "W-2", "--json", check=False)
+        self.assertEqual(wrong_release.returncode, 1)
+        released = self.jrun("lease", "release", "--owner", "W-1", "--json")
+        self.assertTrue(released["released"])
+        self.assertFalse(self.jrun("lease", "status", "--json")["active"])
+
+        lease_path = self.root / "runs" / "lab_lease.json"
+        lease_path.write_text(
+            json.dumps(
+                {
+                    "owner": "W-old",
+                    "acquired_ts": time.time() - 120,
+                    "expires_ts": time.time() - 60,
+                    "expires_at": "2026-01-01T00:00:00+00:00",
+                }
+            ),
+            encoding="utf-8",
+        )
+        expired = self.jrun("lease", "status", "--json")
+        self.assertTrue(expired["expired"])
+        self.assertFalse(expired["active"])
+        taken = self.jrun("lease", "acquire", "--owner", "W-2", "--ttl", "30", "--json")
+        self.assertTrue(taken["ok"])
+        self.assertEqual(taken["lease"]["owner"], "W-2")
 
     def test_compact_and_primitives(self):
         i1 = self.jrun(
